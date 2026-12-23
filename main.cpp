@@ -105,6 +105,7 @@ using SetBackgroundFn = void (*)(uint8_t, uint8_t);
 using SetWrapFn = void (*)(float);
 using ScreenFn = int (*)();
 using TouchFn = void (*)(int, int, int, int);
+using KeyboardFn = void (*)(bool, int32_t, int32_t, bool);
 using TickFn = void (*)(float);
 
 void* g_gameHandle = nullptr;
@@ -175,6 +176,7 @@ SetWrapFn g_setWrap = nullptr;
 ScreenFn g_screenWidth = nullptr;
 ScreenFn g_screenHeight = nullptr;
 TouchFn g_originalTouch = nullptr;
+KeyboardFn g_originalKeyboard = nullptr;
 TickFn g_originalTick = nullptr;
 
 uint8_t* g_scriptSpace = nullptr;
@@ -760,16 +762,16 @@ bool HandleCleoMenuOpcode(RunningScript* script, uint16_t opcode) {
             }
             script->currentIP = cursor;
             return true;
-        case 0x0DE2: // get_menu_button_state (no hardware back-key hook in this target build)
+        case 0x0DE2: // get_menu_button_state
             if (!ReadNextArgument(script, cursor, first, &output))
                 return StopMalformedCleoOpcode(script, opcode);
-            *output = 0;
+            *output = cleomenu::MenuButtonState() ? 1 : 0;
             script->currentIP = cursor;
             return true;
         case 0x0DE3: // get_menu_button_pressed
             if (!ReadNextArgument(script, cursor, first, &output) || !ReadNextArgument(script, cursor, second))
                 return StopMalformedCleoOpcode(script, opcode);
-            *output = 0;
+            *output = cleomenu::MenuButtonPressedTimed(static_cast<uint32_t>(std::max(0, second))) ? 1 : 0;
             script->currentIP = cursor;
             return true;
         case 0x0DE4: // PSP control input is not present on Android
@@ -939,6 +941,11 @@ void HookTouch(int type, int id, int x, int y) {
     if (g_originalTouch) g_originalTouch(type, id, x, y);
 }
 
+void HookKeyboard(bool pressed, int32_t id, int32_t value, bool isGamepad) {
+    if (id == 8 && !isGamepad) cleomenu::MenuButtonEvent(pressed);
+    if (g_originalKeyboard) g_originalKeyboard(pressed, id, value, isGamepad);
+}
+
 bool ResolveRuntime() {
     g_startScript = Resolve<StartScriptFn>("_ZN11CTheScripts14StartNewScriptEPh");
     g_localVariable = Resolve<LocalVariableFn>("_ZN14CRunningScript25GetPointerToLocalVariableEj");
@@ -992,6 +999,7 @@ ON_MOD_LOAD() {
     HookSymbol("_Z18OS_ApplicationTickf", (void*)HookTick, (void**)&g_originalTick);
     HookSymbol("_ZN4CHud13DrawAfterFadeEv", (void*)HookAfterFadeImpl, (void**)&g_originalAfterFade);
     HookSymbol("_Z14AND_TouchEventiiii", (void*)HookTouch, (void**)&g_originalTouch);
+    HookSymbol("_Z17AND_KeyboardEventbiib", (void*)HookKeyboard, (void**)&g_originalKeyboard);
 
     ScanScripts();
     g_runtimeStartMs = NowMs();
