@@ -431,6 +431,15 @@ void ScanScripts() {
     int invokableId = 0;
     for (size_t i = 0; i < g_scripts.size(); ++i) {
         ScriptFile& script = g_scripts[i];
+        // Never put a script with a missing/empty bytecode buffer into either
+        // the auto-start queue or the CSI list. StartNewScript dereferences its
+        // first argument immediately on this game build.
+        if (!script.code || script.size == 0 || script.size > kMaxScriptBytes) {
+            logger->Print(LogP_Warn,
+                          "CLEO: excluded invalid script %s (code=%p size=%zu)",
+                          script.name.c_str(), script.code.get(), script.size);
+            continue;
+        }
         if (script.name == "__cleo_menu.csa") g_menuScriptIndex = static_cast<int>(i);
         if (script.autoStart) g_autostart.push_back(i);
         if (script.invokable) {
@@ -452,6 +461,15 @@ void ScanScripts() {
 bool StartScript(size_t index) {
     if (index >= g_scripts.size() || !g_startScript) return false;
     ScriptFile& file = g_scripts[index];
+    // Defensive boundary: the supported game's StartNewScript crashes on a
+    // null bytecode pointer instead of rejecting it. Keep this check here even
+    // though ScanScripts filters invalid entries before scheduling them.
+    if (!file.code || file.size == 0 || file.size > kMaxScriptBytes) {
+        logger->Print(LogP_Error,
+                      "CLEO: refused to start %s at index %zu: invalid bytecode (code=%p size=%zu)",
+                      file.name.c_str(), index, file.code.get(), file.size);
+        return false;
+    }
     if (file.thread) {
         if (*reinterpret_cast<uint8_t*>(static_cast<uint8_t*>(file.thread) + 0x114) != 0) return true;
         file.thread = nullptr;
