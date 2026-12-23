@@ -6,32 +6,27 @@
 
 namespace cleomenu {
 
-struct Item {
-    std::string label;
-    int scriptIndex = -1; // >= 0 for the built-in .csi launcher, -1 for script-created menu rows
-};
+struct Colour { uint8_t r, g, b, a; };
+enum class Align : uint8_t { Center, Left, Right };
+enum class Style : uint8_t { Simple, Classic, Special };
 
-struct Colour {
-    uint8_t r, g, b, a;
-};
+using DrawPoly = void (*)(float tlx, float tly, float trx, float try_,
+                          float blx, float bly, float brx, float bry,
+                          const Colour& colour);
+using DrawText = void (*)(const char* text, float x, float y, Align align,
+                          float scaleX, float scaleY, const Colour& colour, Style style);
 
-using DrawRect = void (*)(float left, float top, float right, float bottom, const Colour& colour);
-using DrawText = void (*)(float x, float y, const char* text, float scale, const Colour& colour);
-
-void SetBuiltinItems(const std::vector<Item>& items);
-void OpenBuiltin();
+void CreateCustom(const std::string& title, const std::string& closeLabel,
+                  const std::vector<std::string>& items);
 void Close();
 bool IsOpen();
-bool IsBuiltinOpen();
-
-void CreateCustom(const std::string& title, const std::string& closeLabel, const std::vector<std::string>& items);
 void ShowOpenArrow();
 void HideOpenArrow();
-void Draw(float screenWidth, float screenHeight, DrawRect drawRect, DrawText drawText);
+void Draw(DrawPoly drawPoly, DrawText drawText);
 
-// Android touch event values used by GTA SA: UP=1, DOWN=2, HOLD=3.
+// Android AND_TouchEvent values: NONE=0, UP=1, DOWN=2, HOLD=3.
 void Touch(int type, int fingerId, int x, int y, float screenWidth, float screenHeight);
-int TakePendingBuiltinScript();
+bool TakeOpenRequest();
 
 int GetTouchedItemIndex(uint32_t maxAgeMs);
 void SetActiveItemIndex(int index);
