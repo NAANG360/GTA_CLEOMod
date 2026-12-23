@@ -698,7 +698,7 @@ bool HandleCleoMenuOpcode(RunningScript* script, uint16_t opcode) {
                     auto gxt = g_gxtEntries.find(UpperKey(rawLabel));
                     if (gxt != g_gxtEntries.end()) {
                         std::vector<uint16_t> wide = gxt->second;
-                        if ((flags & 0x02) && wide.size() > 21) wide.resize(20);
+                        if ((flags & 0x02) && wide.size() > 20) wide.resize(20);
                         label = Utf16ToUtf8(wide);
                     } else if (g_originalTextGet && g_textHandle) {
                         uint16_t* stock = g_originalTextGet(g_textHandle, rawLabel.c_str());
