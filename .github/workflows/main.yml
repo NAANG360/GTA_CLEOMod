@@ -39,6 +39,11 @@ jobs:
           test -x "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++"
           "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++" --version
 
+      - name: Validate CLEO menu and touch state machine
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -I. cleo_menu.cpp tests/cleo_menu_test.cpp -o /tmp/cleo-menu-test
+          /tmp/cleo-menu-test
+
       - name: Build 64-bit module
         run: ndk-build NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=./Android.mk NDK_APPLICATION_MK=./Application.mk NDK_DEBUG=0 -j2
 
