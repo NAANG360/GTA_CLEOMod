@@ -55,10 +55,16 @@ jobs:
           "$READ_ELF" -h libs/arm64-v8a/libCLEOMod.so | grep -E 'Class:.*ELF64|Machine:.*AArch64'
           "$READ_ELF" -Ws libs/arm64-v8a/libCLEOMod.so | grep -E '__GetModInfo|OnModLoad'
 
+      - name: Package AML library and CLEO Android license
+        run: |
+          mkdir -p dist
+          cp libs/arm64-v8a/libCLEOMod.so dist/libCLEOMod.so
+          cp third_party/CLEO-ANDROID-LICENSE dist/LICENSE-CLEO-ANDROID.txt
+
       - name: Upload installable AML library
         uses: actions/upload-artifact@v4
         with:
           name: CLEOMod-arm64-v8a
-          path: libs/arm64-v8a/libCLEOMod.so
+          path: dist/
           if-no-files-found: error
           retention-days: 30
