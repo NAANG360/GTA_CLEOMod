@@ -1,7 +1,14 @@
 #include <mod/amlmod.h>
 #include <mod/logger.h>
+#include "cleo_menu.hpp"
 
 #include <algorithm>
+#include <array>
+#include <chrono>
+#include <cctype>
+#include <unordered_map>
+#include <set>
+#include <sstream>
 #include <cctype>
 #include <cstdlib>
 #include <new>
@@ -30,10 +37,8 @@ constexpr size_t kIpOffset = 0x20;
 constexpr size_t kNameOffset = 0x10;
 constexpr size_t kExternalOffset = 0x117;
 constexpr size_t kCondOffset = 0x115;
-constexpr size_t kTrainClassOffset = 0x738;
-constexpr size_t kTrainSpeedOffset = 0x75C;
-constexpr int kMaxScriptBytes = 4 * 1024 * 1024;
-constexpr int kMenuRows = 8;
+constexpr size_t kMaxScriptBytes = 4 * 1024 * 1024;
+constexpr size_t kScriptSpaceSize = 1024 * 1024;
 
 struct RunningScript {
     void* next;
@@ -69,6 +74,10 @@ struct ScriptFile {
     std::string name;
     std::string path;
     bool autoStart = false;
+    bool invokable = false;
+    bool everStarted = false;
+    int invokableId = -1;
+    std::string displayName;
     std::unique_ptr<uint8_t[]> code;
     size_t size = 0;
     void* thread = nullptr;
@@ -97,7 +106,6 @@ using SetWrapFn = void (*)(float);
 using ScreenFn = int (*)();
 using TouchFn = void (*)(int, int, int, int);
 using TickFn = void (*)(float);
-using VehicleFn = void* (*)(int);
 
 void* g_gameHandle = nullptr;
 
@@ -168,21 +176,18 @@ ScreenFn g_screenWidth = nullptr;
 ScreenFn g_screenHeight = nullptr;
 TouchFn g_originalTouch = nullptr;
 TickFn g_originalTick = nullptr;
-VehicleFn g_getVehicle = nullptr;
 
 uint8_t* g_scriptSpace = nullptr;
 std::vector<ScriptFile> g_scripts;
 std::vector<size_t> g_autostart;
+std::vector<std::string> g_fxtPaths;
 size_t g_nextAutoStart = 0;
 std::atomic<int> g_pendingStart{-1};
-std::atomic<bool> g_menuOpen{false};
-std::atomic<bool> g_freezeTrains{false};
-std::atomic<int> g_selected{0};
 std::atomic<bool> g_runtimeReady{false};
-
-struct FingerState { int x = 0; int y = 0; int startX = 0; int startY = 0; bool pressed = false; };
-FingerState g_fingers[16];
-int g_pressedRow = -1;
+uint64_t g_runtimeStartMs = 0;
+std::unordered_map<std::string, std::vector<uint16_t>> g_gxtEntries;
+using TextGetFn = uint16_t* (*)(void*, const char*);
+TextGetFn g_originalTextGet = nullptr;
 
 uintptr_t GameSymbol(const char* name) {
     if (!g_gameHandle || !aml) return 0;
@@ -219,15 +224,137 @@ bool HasExtension(const char* name, const char* ext) {
     return n >= e && strcasecmp(name + n - e, ext) == 0;
 }
 
+uint64_t NowMs() {
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000ULL + static_cast<uint64_t>(ts.tv_nsec / 1000000ULL);
+}
+
+std::string UpperKey(const std::string& value) {
+    std::string key = value;
+    for (char& c : key) c = static_cast<char>(toupper(static_cast<unsigned char>(c)));
+    return key;
+}
+
+std::string DecorateCsiName(const std::string& fileName) {
+    std::string value = fileName;
+    size_t dot = value.find_last_of('.');
+    if (dot != std::string::npos) value.resize(dot);
+    for (char& c : value) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    const char* prefixes[] = {"gtasa", "cleo"};
+    for (const char* prefix : prefixes) {
+        size_t at = value.find(prefix);
+        if (at == 0) value.erase(at, strlen(prefix));
+    }
+    while (!value.empty() && (value[0] == '.' || value[0] == '_' || value[0] == '-')) value.erase(value.begin());
+    for (char& c : value) {
+        if (c == '.' || c == '_' || c == '-') c = ' ';
+    }
+    std::string cleaned;
+    bool space = false;
+    for (char c : value) {
+        if (c == ' ') {
+            if (!space && !cleaned.empty()) cleaned.push_back(' ');
+            space = true;
+        } else {
+            cleaned.push_back(c);
+            space = false;
+        }
+    }
+    while (!cleaned.empty() && cleaned.back() == ' ') cleaned.pop_back();
+    return cleaned.empty() ? fileName : cleaned;
+}
+
+std::vector<uint16_t> Utf8ToUtf16(const std::string& input) {
+    std::vector<uint16_t> out;
+    for (size_t i = 0; i < input.size();) {
+        uint32_t cp = static_cast<uint8_t>(input[i++]);
+        if (cp >= 0xF0) {
+            cp = (cp & 0x07);
+            if (i + 2 >= input.size()) break;
+            cp = (cp << 18) | ((static_cast<uint8_t>(input[i++]) & 0x3F) << 12) |
+                 ((static_cast<uint8_t>(input[i++]) & 0x3F) << 6) | (static_cast<uint8_t>(input[i++]) & 0x3F);
+        } else if (cp >= 0xE0) {
+            cp &= 0x0F;
+            if (i + 1 >= input.size()) break;
+            cp = (cp << 12) | ((static_cast<uint8_t>(input[i++]) & 0x3F) << 6) | (static_cast<uint8_t>(input[i++]) & 0x3F);
+        } else if (cp >= 0xC0) {
+            cp &= 0x1F;
+            if (i >= input.size()) break;
+            cp = (cp << 6) | (static_cast<uint8_t>(input[i++]) & 0x3F);
+        }
+        if (cp <= 0xFFFF) out.push_back(static_cast<uint16_t>(cp));
+        else {
+            cp -= 0x10000;
+            out.push_back(static_cast<uint16_t>(0xD800 + (cp >> 10)));
+            out.push_back(static_cast<uint16_t>(0xDC00 + (cp & 0x3FF)));
+        }
+    }
+    out.push_back(0);
+    return out;
+}
+
+std::string Utf16ToUtf8(const std::vector<uint16_t>& input) {
+    std::string out;
+    for (size_t i = 0; i < input.size() && input[i]; ++i) {
+        uint32_t cp = input[i];
+        if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < input.size() &&
+            input[i + 1] >= 0xDC00 && input[i + 1] <= 0xDFFF) {
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (input[++i] - 0xDC00);
+        }
+        if (cp <= 0x7F) out.push_back(static_cast<char>(cp));
+        else if (cp <= 0x7FF) {
+            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else if (cp <= 0xFFFF) {
+            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else {
+            out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        }
+    }
+    return out;
+}
+
+void LoadFxtFile(const std::string& path) {
+    std::ifstream file(path);
+    if (!file) return;
+    std::string line;
+    while (std::getline(file, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line[0] == '#') continue;
+        size_t split = line.find_first_of(" \t");
+        if (split == std::string::npos || split == 0) continue;
+        std::string key = UpperKey(line.substr(0, split));
+        size_t valueStart = line.find_first_not_of(" \t", split);
+        if (valueStart == std::string::npos) continue;
+        g_gxtEntries[key] = Utf8ToUtf16(line.substr(valueStart));
+    }
+    logger->Info("CLEO: loaded FXT %s", path.c_str());
+}
+
 void ScanDirectory(const std::string& directory) {
     DIR* dir = opendir(directory.c_str());
     if (!dir) return;
     while (dirent* entry = readdir(dir)) {
         if (entry->d_name[0] == '.') continue;
+        std::string path = JoinPath(directory, entry->d_name);
+        if (HasExtension(entry->d_name, ".fxt")) {
+            g_fxtPaths.push_back(path);
+            continue;
+        }
         bool csa = HasExtension(entry->d_name, ".csa");
         bool csi = HasExtension(entry->d_name, ".csi");
         if (!csa && !csi) continue;
-        std::string path = JoinPath(directory, entry->d_name);
+        bool duplicate = false;
+        for (const ScriptFile& existing : g_scripts) {
+            if (existing.path == path) { duplicate = true; break; }
+        }
+        if (duplicate) continue;
         struct stat st{};
         if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > kMaxScriptBytes) {
             logger->Print(LogP_Warn, "CLEO: skipped invalid script %s", path.c_str());
@@ -239,6 +366,7 @@ void ScanDirectory(const std::string& directory) {
         script.name = entry->d_name;
         script.path = path;
         script.autoStart = csa;
+        script.invokable = csi;
         script.size = static_cast<size_t>(st.st_size);
         script.code.reset(new (std::nothrow) uint8_t[script.size + 16]());
         if (!script.code) continue;
@@ -247,11 +375,7 @@ void ScanDirectory(const std::string& directory) {
             logger->Print(LogP_Warn, "CLEO: failed reading %s", path.c_str());
             continue;
         }
-        size_t index = g_scripts.size();
         g_scripts.emplace_back(std::move(script));
-        if (csa) g_autostart.push_back(index);
-        logger->Info("CLEO: found %s (%u bytes)%s", entry->d_name,
-                     static_cast<unsigned>(st.st_size), csa ? " [auto-start]" : "");
     }
     closedir(dir);
 }
@@ -259,6 +383,8 @@ void ScanDirectory(const std::string& directory) {
 void ScanScripts() {
     g_scripts.clear();
     g_autostart.clear();
+    g_fxtPaths.clear();
+    g_gxtEntries.clear();
     g_nextAutoStart = 0;
     ScanDirectory("/sdcard/cleo/sa");
     const char* appData = aml->GetAndroidDataPath();
@@ -272,13 +398,49 @@ void ScanScripts() {
             ScanDirectory(JoinPath(packageRoot, "cleo/sa"));
         }
     }
-    logger->Info("CLEO: %u scripts discovered", static_cast<unsigned>(g_scripts.size()));
+
+    std::sort(g_scripts.begin(), g_scripts.end(), [](const ScriptFile& a, const ScriptFile& b) {
+        return strcasecmp(a.name.c_str(), b.name.c_str()) < 0;
+    });
+    std::vector<cleomenu::Item> menuItems;
+    int invokableId = 0;
+    for (size_t i = 0; i < g_scripts.size(); ++i) {
+        ScriptFile& script = g_scripts[i];
+        if (script.autoStart) g_autostart.push_back(i);
+        if (script.invokable) {
+            script.invokableId = invokableId++;
+            script.displayName = DecorateCsiName(script.name);
+            char key[32];
+            snprintf(key, sizeof(key), "CSI_%d", script.invokableId);
+            g_gxtEntries[UpperKey(key)] = Utf8ToUtf16(script.displayName);
+            menuItems.push_back(cleomenu::Item{script.displayName, static_cast<int>(i)});
+        }
+    }
+    for (const std::string& path : g_fxtPaths) LoadFxtFile(path);
+    for (cleomenu::Item& item : menuItems) {
+        auto it = std::find_if(g_scripts.begin(), g_scripts.end(), [&](const ScriptFile& script) {
+            return script.invokable && script.displayName == item.label;
+        });
+        if (it != g_scripts.end()) {
+            char key[32];
+            snprintf(key, sizeof(key), "CSI_%d", it->invokableId);
+            auto gxt = g_gxtEntries.find(UpperKey(key));
+            if (gxt != g_gxtEntries.end()) item.label = Utf16ToUtf8(gxt->second);
+        }
+    }
+    cleomenu::SetBuiltinItems(menuItems);
+    logger->Info("CLEO: discovered %u scripts (%d invokable, %u auto-start); %u FXT files",
+                 static_cast<unsigned>(g_scripts.size()), invokableId, static_cast<unsigned>(g_autostart.size()),
+                 static_cast<unsigned>(g_fxtPaths.size()));
 }
 
 bool StartScript(size_t index) {
     if (index >= g_scripts.size() || !g_startScript) return false;
     ScriptFile& file = g_scripts[index];
-    if (file.thread) return true;
+    if (file.thread) {
+        if (*reinterpret_cast<uint8_t*>(static_cast<uint8_t*>(file.thread) + 0x114) != 0) return true;
+        file.thread = nullptr;
+    }
     uint8_t* thread = g_startScript(file.code.get());
     if (!thread) {
         logger->Print(LogP_Warn, "CLEO: game refused script %s", file.name.c_str());
@@ -292,6 +454,7 @@ bool StartScript(size_t index) {
     memcpy(thread + kNameOffset, shortName, strnlen(shortName, 8));
     thread[kExternalOffset] = 1;
     file.thread = thread;
+    file.everStarted = true;
     logger->Info("CLEO: started %s", file.name.c_str());
     return true;
 }
@@ -425,10 +588,7 @@ void HookProcess(RunningScript* script) {
 
 void Text(float x, float y, const char* value, float scale, const Colour& colour) {
     if (!g_printString || !g_setColour || !g_setScale || !g_setFontStyle || !g_setProportional || !g_setEdge) return;
-    int16_t text[160]{};
-    size_t i = 0;
-    for (; value[i] && i < 158; ++i) text[i] = static_cast<uint8_t>(value[i]);
-    text[i] = 0;
+    std::vector<uint16_t> converted = Utf8ToUtf16(value ? value : "");
     Colour shadow{0, 0, 0, colour.a};
     g_setFontStyle(1);
     g_setProportional(1);
@@ -438,7 +598,7 @@ void Text(float x, float y, const char* value, float scale, const Colour& colour
     if (g_setWrap) g_setWrap(g_screenWidth ? static_cast<float>(g_screenWidth()) : 1920.0f);
     if (g_setDropColour) g_setDropColour(&shadow);
     g_setColour(&colour);
-    g_printString(x, y, text);
+    g_printString(x, y, reinterpret_cast<int16_t*>(converted.data()));
 }
 
 void Box(float left, float top, float right, float bottom, const Colour& colour) {
@@ -450,49 +610,27 @@ void Box(float left, float top, float right, float bottom, const Colour& colour)
 float Width() { return g_screenWidth ? static_cast<float>(g_screenWidth()) : 1920.0f; }
 float Height() { return g_screenHeight ? static_cast<float>(g_screenHeight()) : 1080.0f; }
 
-int VisibleStart() {
-    int selected = g_selected.load();
-    return std::max(0, std::min(selected - kMenuRows / 2,
-                                std::max(0, static_cast<int>(g_scripts.size()) - kMenuRows)));
+void MenuDrawRect(float left, float top, float right, float bottom, const cleomenu::Colour& colour) {
+    Box(left * Width(), top * Height(), right * Width(), bottom * Height(),
+        Colour{colour.r, colour.g, colour.b, colour.a});
+}
+
+void MenuDrawText(float x, float y, const char* value, float scale, const cleomenu::Colour& colour) {
+    Text(x * Width(), y * Height(), value, scale * 0.032f * Height() / 27.0f,
+         Colour{colour.r, colour.g, colour.b, colour.a});
 }
 
 void RefreshScriptStates() {
     for (ScriptFile& script : g_scripts) {
-        if (script.thread && *reinterpret_cast<uint8_t*>(static_cast<uint8_t*>(script.thread) + 0x114) == 0)
-            script.thread = nullptr;
+        if (!script.thread) continue;
+        RunningScript* thread = static_cast<RunningScript*>(script.thread);
+        if (thread->isActive == 0) script.thread = nullptr;
     }
 }
 
 void DrawMenu() {
-    if (!g_menuOpen.load() || !g_runtimeReady.load()) return;
-    float w = Width(), h = Height();
-    float unit = h / 1080.0f;
-    float left = w * 0.18f, right = w * 0.82f;
-    float top = h * 0.18f, rowH = 64.0f * unit;
-    Colour bg{12, 16, 24, 235}, head{28, 78, 112, 245}, white{245, 248, 252, 255};
-    Colour selected{48, 116, 160, 245}, muted{175, 190, 205, 255};
-    Box(left, top, right, top + rowH * (std::min<int>(kMenuRows, static_cast<int>(g_scripts.size())) + 2), bg);
-    Box(left, top, right, top + rowH, head);
-    Text(left + 22 * unit, top + 12 * unit, "CLEO 64 - GTA SAN ANDREAS", 0.032f * h / 27.0f, white);
-    int count = static_cast<int>(std::min<size_t>(kMenuRows, g_scripts.size()));
-    int selectedIndex = g_selected.load();
-    int first = VisibleStart();
-    for (int row = 0; row < count; ++row) {
-        int index = first + row;
-        float y = top + rowH * (row + 1);
-        if (index == selectedIndex) Box(left + 4 * unit, y, right - 4 * unit, y + rowH, selected);
-        const ScriptFile& script = g_scripts[static_cast<size_t>(index)];
-        char label[192];
-        snprintf(label, sizeof(label), "%s%s", script.name.c_str(), script.thread ? "  [RUNNING]" : "");
-        Text(left + 22 * unit, y + 12 * unit, label, 0.029f * h / 27.0f, script.thread ? muted : white);
-    }
-    float footer = top + rowH * (count + 1);
-    Box(left, footer, right, footer + rowH, head);
-    char train[96];
-    snprintf(train, sizeof(train), "FREEZE TRAINS: %s", g_freezeTrains.load() ? "ON" : "OFF");
-    Text(left + 22 * unit, footer + 12 * unit, train, 0.029f * h / 27.0f,
-         g_freezeTrains.load() ? Colour{130, 240, 160, 255} : white);
-    Text(right - 170 * unit, footer + 12 * unit, "SWIPE UP TO CLOSE", 0.022f * h / 27.0f, muted);
+    if (!g_runtimeReady.load()) return;
+    cleomenu::Draw(Width(), Height(), MenuDrawRect, MenuDrawText);
 }
 
 void (*g_originalAfterFade)() = nullptr;
@@ -501,82 +639,23 @@ void HookAfterFadeImpl() {
     DrawMenu();
 }
 
-void ApplyTrainFreeze() {
-    if (!g_freezeTrains.load() || !g_getVehicle) return;
-    uintptr_t poolSymbol = GameSymbol("_ZN6CPools15ms_pVehiclePoolE");
-    if (!poolSymbol) return;
-    uint8_t* pool = *reinterpret_cast<uint8_t**>(poolSymbol);
-    if (!pool) return;
-    int8_t* bytes = *reinterpret_cast<int8_t**>(pool + 0x08);
-    int size = *reinterpret_cast<int32_t*>(pool + 0x10);
-    if (!bytes || size <= 0 || size > 10000) return;
-    for (int i = 0; i < size; ++i) {
-        if (bytes[i] < 0) continue;
-        int handle = (i << 8) | static_cast<uint8_t>(bytes[i]);
-        void* vehicle = g_getVehicle(handle);
-        if (!vehicle) continue;
-        if (*reinterpret_cast<uint8_t*>(static_cast<uint8_t*>(vehicle) + kTrainClassOffset) != 6) continue;
-        *reinterpret_cast<float*>(static_cast<uint8_t*>(vehicle) + kTrainSpeedOffset) = 0.0f;
-    }
-}
-
 void HookTick(float dt) {
     if (g_originalTick) g_originalTick(dt);
     if (!g_runtimeReady.load()) return;
     RefreshScriptStates();
-    if (g_nextAutoStart < g_autostart.size()) {
-        StartScript(g_autostart[g_nextAutoStart++]);
+    if (g_nextAutoStart < g_autostart.size() && NowMs() >= g_runtimeStartMs + 3000) {
+        while (g_nextAutoStart < g_autostart.size()) {
+            StartScript(g_autostart[g_nextAutoStart++]);
+        }
     }
     int pending = g_pendingStart.exchange(-1);
     if (pending >= 0) StartScript(static_cast<size_t>(pending));
-    ApplyTrainFreeze();
 }
 
 void HookTouch(int type, int id, int x, int y) {
-    if (id >= 0 && id < 16) {
-        FingerState& finger = g_fingers[id];
-        if (type == 2) {
-            if (!finger.pressed) {
-                finger.startX = x;
-                finger.startY = y;
-                finger.pressed = true;
-                g_pressedRow = -1;
-            }
-            finger.x = x;
-            finger.y = y;
-            float h = Height(), w = Width();
-            if (!g_menuOpen.load() && finger.startY < h * 0.15f && y - finger.startY > h * 0.12f &&
-                abs(x - finger.startX) < w * 0.20f) {
-                g_menuOpen.store(true);
-                g_selected.store(0);
-            }
-            if (g_menuOpen.load()) {
-                float top = h * 0.18f, rowH = 64.0f * h / 1080.0f;
-                int row = static_cast<int>((y - (top + rowH)) / rowH);
-                int visible = static_cast<int>(std::min<size_t>(kMenuRows, g_scripts.size()));
-                if (x > w * 0.18f && x < w * 0.82f && row >= 0 && row < visible) {
-                    int selected = std::max(0, std::min(static_cast<int>(g_scripts.size()) - 1, VisibleStart() + row));
-                    g_selected.store(selected);
-                    g_pressedRow = selected;
-                }
-            }
-        } else if (type == 1) {
-            if (finger.pressed && g_menuOpen.load()) {
-                float h = Height(), w = Width();
-                float top = h * 0.18f, rowH = 64.0f * h / 1080.0f;
-                float footer = top + rowH * (std::min<int>(kMenuRows, static_cast<int>(g_scripts.size())) + 1);
-                if (x > w * 0.18f && x < w * 0.82f && y >= footer && y <= footer + rowH) {
-                    g_freezeTrains.store(!g_freezeTrains.load());
-                } else if (g_pressedRow >= 0 && g_pressedRow < static_cast<int>(g_scripts.size())) {
-                    g_pendingStart.store(g_pressedRow);
-                } else if (finger.startY - y > h * 0.10f) {
-                    g_menuOpen.store(false);
-                }
-            }
-            finger.pressed = false;
-            g_pressedRow = -1;
-        }
-    }
+    cleomenu::Touch(type, id, x, y, Width(), Height());
+    int pending = cleomenu::TakePendingBuiltinScript();
+    if (pending >= 0) g_pendingStart.store(pending);
     if (g_originalTouch) g_originalTouch(type, id, x, y);
 }
 
@@ -586,7 +665,6 @@ bool ResolveRuntime() {
     g_shutdownScript = Resolve<ShutdownScriptFn>("_ZN14CRunningScript18ShutdownThisScriptEv");
     g_updateCompareFlag = Resolve<UpdateCompareFlagFn>("_ZN14CRunningScript17UpdateCompareFlagEh");
     g_scriptSpace = reinterpret_cast<uint8_t*>(GameSymbol("_ZN11CTheScripts11ScriptSpaceE"));
-    g_getVehicle = Resolve<VehicleFn>("_ZN6CPools10GetVehicleEi");
     g_drawRect = Resolve<DrawRectFn>("_ZN9CSprite2d8DrawRectERK5CRectRK5CRGBA");
     g_printString = Resolve<PrintStringFn>("_ZN5CFont11PrintStringEffPs");
     g_setColour = Resolve<SetColourFn>("_ZN5CFont8SetColorE5CRGBA");
