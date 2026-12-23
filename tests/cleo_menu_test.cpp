@@ -25,8 +25,7 @@ int main() {
     Touch(2, 0, 500, 100, 1000.0f, 1000.0f); // point 4
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
     Touch(1, 0, 500, 800, 1000.0f, 1000.0f); // point 6
-    assert(TakeOpenRequest());
-    assert(!TakeOpenRequest());
+    assert(PointSlideDone(4, 6, 0, 1500));
 
     // 0DF2 creates the script-driven menu; drawing preserves its original
     // panel geometry, labels, close target and 8-row page layout.
