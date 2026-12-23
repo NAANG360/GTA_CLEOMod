@@ -9,7 +9,7 @@
 #include <unordered_map>
 #include <set>
 #include <sstream>
-#include <cctype>
+#include <ctime>
 #include <cstdlib>
 #include <new>
 #include <atomic>
@@ -800,6 +800,10 @@ int8_t HookProcessOneCommand(RunningScript* script) {
     if (!script || !script->currentIP) return g_originalProcessOneCommand ? g_originalProcessOneCommand(script) : 0;
     uint16_t opcode = 0;
     memcpy(&opcode, script->currentIP, sizeof(opcode));
+
+    if (HandleTouchKeyOpcode(script, opcode)) return 1;
+    if (HandleCleoMenuOpcode(script, opcode)) return 1;
+
     if (opcode >= 0x0A8E && opcode <= 0x0A91) {
         if (HandleArithmetic(script, opcode)) return 1;
         logger->Print(LogP_Warn, "CLEO: malformed arithmetic opcode %04X in %.8s", opcode, script->name);
@@ -825,7 +829,10 @@ int8_t HookProcessOneCommand(RunningScript* script) {
     }
     // These are CLEO-reserved ranges, not GTA's native SCM table. Stop unsupported commands cleanly rather than
     // letting the game's dispatcher interpret an unknown CLEO opcode as an out-of-range function-table access.
-    if ((opcode >= 0x0A8E && opcode <= 0x0AFF) || (opcode >= 0x0DD0 && opcode <= 0x0DDF)) {
+    if ((opcode >= 0x0A8E && opcode <= 0x0AFF) ||
+        (opcode >= 0x0DD0 && opcode <= 0x0DDF) ||
+        (opcode >= 0x0DE0 && opcode <= 0x0DE5) ||
+        (opcode >= 0x0DEE && opcode <= 0x0DF6)) {
         logger->Print(LogP_Warn, "CLEO: opcode %04X is not implemented yet; stopping script %.8s", opcode, script->name);
         if (g_shutdownScript) g_shutdownScript(script);
         return 0;
@@ -965,6 +972,11 @@ ON_MOD_LOAD() {
     HookSymbol("_Z14AND_TouchEventiiii", (void*)HookTouch, (void**)&g_originalTouch);
 
     ScanScripts();
+    g_runtimeStartMs = NowMs();
+    cleomenu::ShowOpenArrow();
+    // CLEO's GXT hook supplies CSI_n labels and strings loaded from user .fxt files.
+    HookSymbol("_ZN5CText3GetEPKc", reinterpret_cast<void*>(HookTextGet),
+               reinterpret_cast<void**>(&g_originalTextGet));
     g_runtimeReady.store(true);
-    logger->Info("CLEO: ready; swipe down from the top edge to open the script menu");
+    logger->Info("CLEO: ready; swipe from the top centre down through the screen to open the .csi menu");
 }
