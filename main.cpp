@@ -889,8 +889,7 @@ int8_t HookProcessOneCommand(RunningScript* script) {
     // These are CLEO-reserved ranges, not GTA's native SCM table. Stop unsupported commands cleanly rather than
     // letting the game's dispatcher interpret an unknown CLEO opcode as an out-of-range function-table access.
     if ((opcode >= 0x0A8E && opcode <= 0x0AFF) ||
-        (opcode >= 0x0DD0 && opcode <= 0x0DDF &&
-         opcode != 0x0DD0 && opcode != 0x0DDC && opcode != 0x0DDD) ||
+        (opcode >= 0x0DD0 && opcode <= 0x0DDF) ||
         (opcode >= 0x0DE0 && opcode <= 0x0DE5) ||
         (opcode >= 0x0DEE && opcode <= 0x0DF6)) {
         logger->Print(LogP_Warn, "CLEO: opcode %04X is not implemented yet; stopping script %.8s", opcode, script->name);
