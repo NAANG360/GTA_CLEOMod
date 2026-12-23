@@ -188,6 +188,7 @@ uint64_t g_runtimeStartMs = 0;
 std::unordered_map<std::string, std::vector<uint16_t>> g_gxtEntries;
 using TextGetFn = uint16_t* (*)(void*, const char*);
 TextGetFn g_originalTextGet = nullptr;
+void* g_textHandle = nullptr;
 
 uintptr_t GameSymbol(const char* name) {
     if (!g_gameHandle || !aml) return 0;
@@ -593,6 +594,7 @@ bool ReadBoundedCString(const uint8_t*& cursor, std::string& output, size_t maxL
 }
 
 uint16_t* HookTextGet(void* self, const char* key) {
+    if (self) g_textHandle = self;
     if (key && *key) {
         auto it = g_gxtEntries.find(UpperKey(key));
         if (it != g_gxtEntries.end() && !it->second.empty())
@@ -653,8 +655,17 @@ bool HandleCleoMenuOpcode(RunningScript* script, uint16_t opcode) {
                 if (flags & 0x01) {
                     auto gxt = g_gxtEntries.find(UpperKey(rawLabel));
                     if (gxt != g_gxtEntries.end()) {
-                        label = Utf16ToUtf8(gxt->second);
-                        if ((flags & 0x02) && label.size() > 20) label.resize(20);
+                        std::vector<uint16_t> wide = gxt->second;
+                        if ((flags & 0x02) && wide.size() > 21) wide.resize(20);
+                        label = Utf16ToUtf8(wide);
+                    } else if (g_originalTextGet && g_textHandle) {
+                        uint16_t* stock = g_originalTextGet(g_textHandle, rawLabel.c_str());
+                        if (stock) {
+                            std::vector<uint16_t> wide;
+                            for (size_t n = 0; n < 512 && stock[n]; ++n) wide.push_back(stock[n]);
+                            if ((flags & 0x02) && wide.size() > 20) wide.resize(20);
+                            label = Utf16ToUtf8(wide);
+                        }
                     }
                 }
                 items.push_back(label);
@@ -782,9 +793,10 @@ bool HandleCleoMenuOpcode(RunningScript* script, uint16_t opcode) {
 bool HandleTouchKeyOpcode(RunningScript* script, uint16_t opcode) {
     // CLEO's Android menu script encodes key-touch tests as 00E1/80E1 followed by the
     // legacy 0304,04 point-parameter pattern. Keep the bytecode's six-byte layout intact.
+    uint16_t parameterMarker = 0;
+    memcpy(&parameterMarker, script->currentIP + 2, sizeof(parameterMarker));
     if ((opcode != 0x00E1 && opcode != 0x80E1) ||
-        *reinterpret_cast<uint16_t*>(script->currentIP + 2) != 0x0304 ||
-        script->currentIP[4] != 0x04) return false;
+        parameterMarker != 0x0304 || script->currentIP[4] != 0x04) return false;
     const uint32_t point = script->currentIP[5];
     script->notFlag = (opcode == 0x80E1) ? 1 : 0;
     const bool touched = cleomenu::PointTouched(point);
