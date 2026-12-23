@@ -545,6 +545,257 @@ bool HandleArithmetic(RunningScript* script, uint16_t opcode) {
     return true;
 }
 
+size_t ReadableBytes(const void* address, size_t wanted) {
+    if (!address || wanted == 0) return 0;
+    const uintptr_t begin = reinterpret_cast<uintptr_t>(address);
+    FILE* maps = fopen("/proc/self/maps", "r");
+    if (!maps) return 0;
+    char line[512];
+    size_t available = 0;
+    while (fgets(line, sizeof(line), maps)) {
+        unsigned long long low = 0, high = 0;
+        char permissions[5] = {};
+        if (sscanf(line, "%llx-%llx %4s", &low, &high, permissions) != 3) continue;
+        if (permissions[0] == 'r' && begin >= low && begin < high) {
+            available = static_cast<size_t>(std::min<uintptr_t>(wanted, static_cast<uintptr_t>(high) - begin));
+            break;
+        }
+    }
+    fclose(maps);
+    return available;
+}
+
+const uint8_t* ResolveScriptDataAddress(uint32_t rawAddress) {
+    if (!rawAddress) return nullptr;
+    if (g_scriptSpace) {
+        const uint32_t baseLow = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(g_scriptSpace));
+        const uint32_t offset = rawAddress - baseLow;
+        if (offset < kScriptSpaceSize) return g_scriptSpace + offset;
+        if (rawAddress < kScriptSpaceSize) return g_scriptSpace + rawAddress;
+    }
+    for (const ScriptFile& file : g_scripts) {
+        const uint32_t baseLow = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(file.code.get()));
+        const uint32_t offset = rawAddress - baseLow;
+        if (offset < file.size) return file.code.get() + offset;
+    }
+    const uint8_t* candidate = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(rawAddress));
+    return ReadableBytes(candidate, 1) ? candidate : nullptr;
+}
+
+bool ReadBoundedCString(const uint8_t*& cursor, std::string& output, size_t maxLength = 512) {
+    output.clear();
+    size_t readable = ReadableBytes(cursor, maxLength + 1);
+    if (!readable) return false;
+    const void* terminator = memchr(cursor, 0, readable);
+    if (!terminator) return false;
+    const size_t length = static_cast<const uint8_t*>(terminator) - cursor;
+    output.assign(reinterpret_cast<const char*>(cursor), length);
+    cursor += length + 1;
+    return true;
+}
+
+uint16_t* HookTextGet(void* self, const char* key) {
+    if (key && *key) {
+        auto it = g_gxtEntries.find(UpperKey(key));
+        if (it != g_gxtEntries.end() && !it->second.empty())
+            return it->second.data();
+    }
+    return g_originalTextGet ? g_originalTextGet(self, key) : nullptr;
+}
+
+bool ReadNextArgument(RunningScript* script, uint8_t*& cursor, int32_t& value, int32_t** variable = nullptr) {
+    Argument arg = ReadArgument(script, cursor, variable != nullptr);
+    if (!arg.valid) return false;
+    cursor = arg.next;
+    value = arg.value;
+    if (variable) {
+        if (!arg.variable) return false;
+        *variable = arg.variable;
+    }
+    return true;
+}
+
+bool StopMalformedCleoOpcode(RunningScript* script, uint16_t opcode) {
+    logger->Print(LogP_Warn, "CLEO: malformed opcode %04X in %.8s; stopping that script", opcode, script->name);
+    if (g_shutdownScript) g_shutdownScript(script);
+    return false;
+}
+
+bool HandleCleoMenuOpcode(RunningScript* script, uint16_t opcode) {
+    uint8_t* cursor = script->currentIP + 2;
+    int32_t first = 0, second = 0, third = 0, fourth = 0;
+    int32_t* output = nullptr;
+
+    switch (opcode) {
+        case 0x0DF0: // show_menu_open_arrow
+            cleomenu::ShowOpenArrow();
+            script->currentIP = cursor;
+            return true;
+        case 0x0DF1: // hide_menu_open_arrow
+            cleomenu::HideOpenArrow();
+            script->currentIP = cursor;
+            return true;
+        case 0x0DF2: { // create_menu
+            if (!ReadNextArgument(script, cursor, first) || !ReadNextArgument(script, cursor, second))
+                return StopMalformedCleoOpcode(script, opcode);
+            const uint8_t* data = ResolveScriptDataAddress(static_cast<uint32_t>(first));
+            if (!data || ReadableBytes(data, 4) < 4)
+                return StopMalformedCleoOpcode(script, opcode);
+            const uint8_t flags = data[0];
+            data += 4; // flags byte plus the three reserved bytes in CLEO's menu descriptor
+            std::string title, closeLabel;
+            if (!ReadBoundedCString(data, title) || !ReadBoundedCString(data, closeLabel))
+                return StopMalformedCleoOpcode(script, opcode);
+            std::vector<std::string> items;
+            const int requested = std::max(0, std::min(second, 256));
+            for (int i = 0; i < requested; ++i) {
+                std::string rawLabel;
+                if (!ReadBoundedCString(data, rawLabel, 1024)) break;
+                std::string label = rawLabel;
+                if (flags & 0x01) {
+                    auto gxt = g_gxtEntries.find(UpperKey(rawLabel));
+                    if (gxt != g_gxtEntries.end()) {
+                        label = Utf16ToUtf8(gxt->second);
+                        if ((flags & 0x02) && label.size() > 20) label.resize(20);
+                    }
+                }
+                items.push_back(label);
+            }
+            cleomenu::CreateCustom(title, closeLabel, items);
+            script->currentIP = cursor;
+            return true;
+        }
+        case 0x0DF3: // delete_menu
+            cleomenu::Close();
+            script->currentIP = cursor;
+            return true;
+        case 0x0DF4: // %1d% = get_menu_touched_item_index %2d%
+            if (!ReadNextArgument(script, cursor, first, &output) ||
+                !ReadNextArgument(script, cursor, second))
+                return StopMalformedCleoOpcode(script, opcode);
+            *output = cleomenu::GetTouchedItemIndex(static_cast<uint32_t>(std::max(0, second)));
+            script->currentIP = cursor;
+            return true;
+        case 0x0DF5: // set_menu_active_item_index
+            if (!ReadNextArgument(script, cursor, first))
+                return StopMalformedCleoOpcode(script, opcode);
+            cleomenu::SetActiveItemIndex(first);
+            script->currentIP = cursor;
+            return true;
+        case 0x0DF6: // %1d% = get_menu_active_item_index
+            if (!ReadNextArgument(script, cursor, first, &output))
+                return StopMalformedCleoOpcode(script, opcode);
+            *output = cleomenu::GetActiveItemIndex();
+            script->currentIP = cursor;
+            return true;
+        case 0x0DEE: { // %1d%, %2d% = invokable_script_stats
+            int32_t* pageCount = nullptr;
+            if (!ReadNextArgument(script, cursor, first, &output) ||
+                !ReadNextArgument(script, cursor, second, &pageCount))
+                return StopMalformedCleoOpcode(script, opcode);
+            int count = 0;
+            for (const ScriptFile& file : g_scripts) if (file.invokable) ++count;
+            *output = count;
+            *pageCount = count / 12 + 1; // matches the Android CLEO script-menu contract
+            script->currentIP = cursor;
+            return true;
+        }
+        case 0x0DEF: { // %1d% = start_invokable_script %2d%
+            if (!ReadNextArgument(script, cursor, first, &output) ||
+                !ReadNextArgument(script, cursor, second))
+                return StopMalformedCleoOpcode(script, opcode);
+            ScriptFile* selected = nullptr;
+            size_t selectedIndex = 0;
+            for (size_t i = 0; i < g_scripts.size(); ++i) {
+                if (g_scripts[i].invokable && g_scripts[i].invokableId == second) {
+                    selected = &g_scripts[i];
+                    selectedIndex = i;
+                    break;
+                }
+            }
+            if (!selected) *output = -1;
+            else {
+                bool running = false;
+                if (selected->thread) {
+                    running = static_cast<RunningScript*>(selected->thread)->isActive != 0;
+                    if (!running) selected->thread = nullptr;
+                }
+                if (running) *output = 2;
+                else {
+                    const bool restarted = selected->everStarted;
+                    *output = StartScript(selectedIndex) ? (restarted ? 1 : 0) : -1;
+                }
+            }
+            script->currentIP = cursor;
+            return true;
+        }
+        case 0x0DE0: // get_touch_point_state
+            if (!ReadNextArgument(script, cursor, first, &output) ||
+                !ReadNextArgument(script, cursor, second) || !ReadNextArgument(script, cursor, third))
+                return StopMalformedCleoOpcode(script, opcode);
+            *output = cleomenu::PointTouchedTimed(static_cast<uint32_t>(second),
+                                                   static_cast<uint32_t>(std::max(0, third))) ? 1 : 0;
+            script->currentIP = cursor;
+            return true;
+        case 0x0DE1: // get_touch_slide_state
+            if (!ReadNextArgument(script, cursor, first, &output) ||
+                !ReadNextArgument(script, cursor, second) || !ReadNextArgument(script, cursor, third) ||
+                !ReadNextArgument(script, cursor, fourth))
+                return StopMalformedCleoOpcode(script, opcode);
+            {
+                int32_t fifth = 0;
+                if (!ReadNextArgument(script, cursor, fifth))
+                    return StopMalformedCleoOpcode(script, opcode);
+                *output = cleomenu::PointSlideDone(static_cast<uint32_t>(second), static_cast<uint32_t>(third),
+                    static_cast<uint32_t>(std::max(0, fourth)), static_cast<uint32_t>(std::max(0, fifth))) ? 1 : 0;
+            }
+            script->currentIP = cursor;
+            return true;
+        case 0x0DE2: // get_menu_button_state (no hardware back-key hook in this target build)
+            if (!ReadNextArgument(script, cursor, first, &output))
+                return StopMalformedCleoOpcode(script, opcode);
+            *output = 0;
+            script->currentIP = cursor;
+            return true;
+        case 0x0DE3: // get_menu_button_pressed
+            if (!ReadNextArgument(script, cursor, first, &output) || !ReadNextArgument(script, cursor, second))
+                return StopMalformedCleoOpcode(script, opcode);
+            *output = 0;
+            script->currentIP = cursor;
+            return true;
+        case 0x0DE4: // PSP control input is not present on Android
+            if (!ReadNextArgument(script, cursor, first, &output) || !ReadNextArgument(script, cursor, second))
+                return StopMalformedCleoOpcode(script, opcode);
+            *output = 0;
+            script->currentIP = cursor;
+            return true;
+        case 0x0DE5: // PSP control pressed input is not present on Android
+            if (!ReadNextArgument(script, cursor, first, &output) ||
+                !ReadNextArgument(script, cursor, second) || !ReadNextArgument(script, cursor, third))
+                return StopMalformedCleoOpcode(script, opcode);
+            *output = 0;
+            script->currentIP = cursor;
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool HandleTouchKeyOpcode(RunningScript* script, uint16_t opcode) {
+    // CLEO's Android menu script encodes key-touch tests as 00E1/80E1 followed by the
+    // legacy 0304,04 point-parameter pattern. Keep the bytecode's six-byte layout intact.
+    if ((opcode != 0x00E1 && opcode != 0x80E1) ||
+        *reinterpret_cast<uint16_t*>(script->currentIP + 2) != 0x0304 ||
+        script->currentIP[4] != 0x04) return false;
+    const uint32_t point = script->currentIP[5];
+    script->notFlag = (opcode == 0x80E1) ? 1 : 0;
+    const bool touched = cleomenu::PointTouched(point);
+    if (g_updateCompareFlag) g_updateCompareFlag(script, touched ? 1 : 0);
+    else script->condResult = touched ? 1 : 0;
+    script->currentIP += 6;
+    return true;
+}
+
 int8_t HookProcessOneCommand(RunningScript* script) {
     if (!script || !script->currentIP) return g_originalProcessOneCommand ? g_originalProcessOneCommand(script) : 0;
     uint16_t opcode = 0;
