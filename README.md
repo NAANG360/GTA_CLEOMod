@@ -11,7 +11,7 @@ This branch targets **GTA: San Andreas Android 2.11.311 (`arm64-v8a`)** with SA:
 - Script names are normalized to readable lower-case labels (`gtasa.car_spawner.csi` becomes `car spawner`).
 - `.fxt` files are parsed and can override the generated `CSI_n` labels.
 - CLEO menu commands `0DF0`–`0DF6` are handled, including script-created menus (`0DF2`), delete (`0DF3`), touch result (`0DF4`), active item (`0DF5`/`0DF6`), and open-arrow control (`0DF0`/`0DF1`).
-- Invokable-script commands `0DEE` and `0DEF`, touch-point/slide commands `0DE0`/`0DE1`, and the menu/PSP state commands `0DE2`–`0DE5` are routed through the menu runtime. PSP controls and the physical menu-button state return false on Android.
+- Invokable-script commands `0DEE` and `0DEF`, touch-point/slide commands `0DE0`/`0DE1`, and the menu-button state commands `0DE2`/`0DE3` are implemented. The `AND_KeyboardEvent` hook maps Android key ID 8 to the CLEO menu-button state. PSP control commands `0DE4`/`0DE5` return false on Android.
 - The legacy `00E1`/`80E1` touch-point test encoding is intercepted for CLEO scripts.
 - Menu state and touch interactions have a host-side automated test in CI.
 
