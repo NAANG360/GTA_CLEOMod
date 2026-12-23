@@ -806,8 +806,20 @@ bool HandleTouchKeyOpcode(RunningScript* script, uint16_t opcode) {
     return true;
 }
 
+bool IsManagedScriptThread(const RunningScript* thread) {
+    if (!thread || thread->isExternal == 0 || !thread->baseIP) return false;
+    for (const ScriptFile& file : g_scripts) {
+        if (file.thread == thread && file.code.get() == thread->baseIP) return true;
+    }
+    return false;
+}
+
 int8_t HookProcessOneCommand(RunningScript* script) {
     if (!script || !script->currentIP) return g_originalProcessOneCommand ? g_originalProcessOneCommand(script) : 0;
+    // This hook is process-wide. CLEO extensions must never be applied to GTA's story,
+    // mission, or another mod's script threads.
+    if (!IsManagedScriptThread(script))
+        return g_originalProcessOneCommand ? g_originalProcessOneCommand(script) : 0;
     uint16_t opcode = 0;
     memcpy(&opcode, script->currentIP, sizeof(opcode));
 
