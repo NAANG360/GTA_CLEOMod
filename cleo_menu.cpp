@@ -32,7 +32,6 @@ TouchPointState g_touchState[kMaxTouchPointers][kTouchMax]{};
 uint64_t g_touchPoints[10]{};
 bool g_menuButtonState = false;
 uint64_t g_menuButtonEventTime = 0;
-bool g_openRequest = false;
 
 std::string g_menuName;
 std::string g_menuCloseName;
@@ -326,21 +325,6 @@ void Touch(int type, int fingerId, int x, int y, float screenWidth, float screen
 
     if (type == kTouchDown) HandleMenuTouch(px / 100.0f, py / 100.0f);
 
-    if (type == kTouchUp && fingerId >= 0 && fingerId < kMaxTouchPointers &&
-        g_menuActivePage == -1) {
-        const TouchPointState& down = g_touchState[fingerId][kTouchDown];
-        const TouchPointState& up = g_touchState[fingerId][kTouchUp];
-        if (down.point == 4 && up.point == 6 && up.time > down.time &&
-            up.time - down.time <= 1500 && now <= up.time + kTouchExistMs) {
-            g_openRequest = true;
-        }
-    }
-}
-
-bool TakeOpenRequest() {
-    const bool result = g_openRequest;
-    g_openRequest = false;
-    return result;
 }
 
 int GetTouchedItemIndex(uint32_t maxAgeMs) {
