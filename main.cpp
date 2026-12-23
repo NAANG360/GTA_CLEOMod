@@ -241,12 +241,11 @@ std::string DecorateCsiName(const std::string& fileName) {
     size_t dot = value.find_last_of('.');
     if (dot != std::string::npos) value.resize(dot);
     for (char& c : value) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
-    const char* prefixes[] = {"gtasa", "cleo"};
+    const char* prefixes[] = {"gta3", "gtavcs", "gtavc", "gtasa", "gtalcs", "csi"};
     for (const char* prefix : prefixes) {
-        size_t at = value.find(prefix);
-        if (at == 0) value.erase(at, strlen(prefix));
+        size_t at = 0;
+        while ((at = value.find(prefix, at)) != std::string::npos) value.erase(at, strlen(prefix));
     }
-    while (!value.empty() && (value[0] == '.' || value[0] == '_' || value[0] == '-')) value.erase(value.begin());
     for (char& c : value) {
         if (c == '.' || c == '_' || c == '-') c = ' ';
     }
@@ -402,7 +401,6 @@ void ScanScripts() {
     std::sort(g_scripts.begin(), g_scripts.end(), [](const ScriptFile& a, const ScriptFile& b) {
         return strcasecmp(a.name.c_str(), b.name.c_str()) < 0;
     });
-    std::vector<cleomenu::Item> menuItems;
     int invokableId = 0;
     for (size_t i = 0; i < g_scripts.size(); ++i) {
         ScriptFile& script = g_scripts[i];
@@ -413,20 +411,20 @@ void ScanScripts() {
             char key[32];
             snprintf(key, sizeof(key), "CSI_%d", script.invokableId);
             g_gxtEntries[UpperKey(key)] = Utf8ToUtf16(script.displayName);
-            menuItems.push_back(cleomenu::Item{script.displayName, static_cast<int>(i)});
         }
     }
+    // Load user FXT files after generating default CSI_n entries so an explicit
+    // FXT definition can override the display label, as it does in CLEO Android.
     for (const std::string& path : g_fxtPaths) LoadFxtFile(path);
-    for (cleomenu::Item& item : menuItems) {
-        auto it = std::find_if(g_scripts.begin(), g_scripts.end(), [&](const ScriptFile& script) {
-            return script.invokable && script.displayName == item.label;
-        });
-        if (it != g_scripts.end()) {
-            char key[32];
-            snprintf(key, sizeof(key), "CSI_%d", it->invokableId);
-            auto gxt = g_gxtEntries.find(UpperKey(key));
-            if (gxt != g_gxtEntries.end()) item.label = Utf16ToUtf8(gxt->second);
-        }
+    std::vector<cleomenu::Item> menuItems;
+    for (size_t i = 0; i < g_scripts.size(); ++i) {
+        const ScriptFile& script = g_scripts[i];
+        if (!script.invokable) continue;
+        char key[32];
+        snprintf(key, sizeof(key), "CSI_%d", script.invokableId);
+        auto gxt = g_gxtEntries.find(UpperKey(key));
+        const std::string label = (gxt != g_gxtEntries.end()) ? Utf16ToUtf8(gxt->second) : script.displayName;
+        menuItems.push_back(cleomenu::Item{label, static_cast<int>(i)});
     }
     cleomenu::SetBuiltinItems(menuItems);
     logger->Info("CLEO: discovered %u scripts (%d invokable, %u auto-start); %u FXT files",
