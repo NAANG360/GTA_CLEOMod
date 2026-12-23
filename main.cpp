@@ -412,6 +412,7 @@ void ScanScripts() {
     // rather than by a separate hard-coded launcher.
     ScriptFile menuScript;
     menuScript.name = "__cleo_menu.csa";
+    menuScript.autoStart = true;
     menuScript.size = sizeof(core::sa_menu_script);
     menuScript.code.reset(new (std::nothrow) uint8_t[menuScript.size + 16]());
     if (menuScript.code) {
@@ -1002,8 +1003,6 @@ void HookTick(float dt) {
 
 void HookTouch(int type, int id, int x, int y) {
     cleomenu::Touch(type, id, x, y, Width(), Height());
-    if (cleomenu::TakeOpenRequest() && g_menuScriptIndex >= 0)
-        g_pendingStart.store(g_menuScriptIndex);
     if (g_originalTouch) g_originalTouch(type, id, x, y);
 }
 
