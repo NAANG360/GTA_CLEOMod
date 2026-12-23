@@ -646,9 +646,12 @@ bool HandleCleoMenuOpcode(RunningScript* script, uint16_t opcode) {
             if (!ReadNextArgument(script, cursor, first, &output) ||
                 !ReadNextArgument(script, cursor, second))
                 return StopMalformedCleoOpcode(script, opcode);
-            const intptr_t offset = static_cast<intptr_t>(second);
-            *output = static_cast<int32_t>(static_cast<uint32_t>(
-                reinterpret_cast<uintptr_t>(script->baseIP + offset)));
+            const int32_t signedOffset = second;
+            const uintptr_t base = reinterpret_cast<uintptr_t>(script->baseIP);
+            const uintptr_t address = signedOffset >= 0
+                ? base + static_cast<uint32_t>(signedOffset)
+                : base - static_cast<int64_t>(signedOffset);
+            *output = static_cast<int32_t>(static_cast<uint32_t>(address));
             script->currentIP = cursor;
             return true;
         }
