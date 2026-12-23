@@ -1086,8 +1086,12 @@ ON_MOD_LOAD() {
                                        (void**)&g_originalTick);
     const bool keyboardHooked = HookSymbol("_Z17AND_KeyboardEventbiib", (void*)HookKeyboard,
                                            (void**)&g_originalKeyboard);
-    logger->Info("CLEO: optional hooks process=%d tick=%d keyboard=%d",
-                 processHooked, tickHooked, keyboardHooked);
+    logger->Info("CLEO: optional hooks process=%d keyboard=%d; required script tick=%d",
+                 processHooked, keyboardHooked, tickHooked);
+    if (!tickHooked || !g_originalTick) {
+        logger->Error("CLEO: cannot start the embedded CLEO menu script; application tick hook unavailable");
+        return;
+    }
 
     ScanScripts();
     if (g_menuScriptIndex < 0) {
