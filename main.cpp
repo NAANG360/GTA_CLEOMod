@@ -1,6 +1,7 @@
 #include <mod/amlmod.h>
 #include <mod/logger.h>
 #include "cleo_menu.hpp"
+#include "core_menu.h"
 
 #include <algorithm>
 #include <array>
@@ -95,6 +96,7 @@ using ShutdownScriptFn = void (*)(RunningScript*);
 using UpdateCompareFlagFn = void (*)(RunningScript*, uint8_t);
 using LocalVariableFn = int32_t* (*)(void*, uint32_t);
 using DrawRectFn = void (*)(const Rect*, const Colour*);
+using DrawPolygonFn = void (*)(float, float, float, float, float, float, float, float, const Colour*);
 using PrintStringFn = void (*)(float, float, int16_t*);
 using SetColourFn = void (*)(const Colour*);
 using SetScaleFn = void (*)(float);
@@ -164,6 +166,8 @@ ShutdownScriptFn g_shutdownScript = nullptr;
 UpdateCompareFlagFn g_updateCompareFlag = nullptr;
 LocalVariableFn g_localVariable = nullptr;
 DrawRectFn g_drawRect = nullptr;
+DrawPolygonFn g_drawPolygon = nullptr;
+uint8_t* g_fontDetails = nullptr;
 PrintStringFn g_printString = nullptr;
 SetColourFn g_setColour = nullptr;
 SetColourFn g_setDropColour = nullptr;
@@ -185,6 +189,8 @@ std::vector<size_t> g_autostart;
 std::vector<std::string> g_fxtPaths;
 size_t g_nextAutoStart = 0;
 std::atomic<int> g_pendingStart{-1};
+int g_menuScriptIndex = -1;
+std::unordered_map<uint32_t, uint32_t> g_mutexVars;
 std::atomic<bool> g_runtimeReady{false};
 uint64_t g_runtimeStartMs = 0;
 std::unordered_map<std::string, std::vector<uint16_t>> g_gxtEntries;
@@ -401,12 +407,28 @@ void ScanScripts() {
         }
     }
 
+    // The original CLEO Android menu is itself a compiled .csi-style script.
+    // Keep its bytecode intact so the 0DF2 menu is created by CLEO's own script,
+    // rather than by a separate hard-coded launcher.
+    ScriptFile menuScript;
+    menuScript.name = "__cleo_menu.csa";
+    menuScript.size = sizeof(core::sa_menu_script);
+    menuScript.code.reset(new (std::nothrow) uint8_t[menuScript.size + 16]());
+    if (menuScript.code) {
+        memcpy(menuScript.code.get(), core::sa_menu_script, menuScript.size);
+        g_scripts.emplace_back(std::move(menuScript));
+    } else {
+        logger->Error("CLEO: could not allocate the original CLEO menu script");
+    }
+
     std::sort(g_scripts.begin(), g_scripts.end(), [](const ScriptFile& a, const ScriptFile& b) {
         return strcasecmp(a.name.c_str(), b.name.c_str()) < 0;
     });
+    g_menuScriptIndex = -1;
     int invokableId = 0;
     for (size_t i = 0; i < g_scripts.size(); ++i) {
         ScriptFile& script = g_scripts[i];
+        if (script.name == "__cleo_menu.csa") g_menuScriptIndex = static_cast<int>(i);
         if (script.autoStart) g_autostart.push_back(i);
         if (script.invokable) {
             script.invokableId = invokableId++;
@@ -419,17 +441,6 @@ void ScanScripts() {
     // Load user FXT files after generating default CSI_n entries so an explicit
     // FXT definition can override the display label, as it does in CLEO Android.
     for (const std::string& path : g_fxtPaths) LoadFxtFile(path);
-    std::vector<cleomenu::Item> menuItems;
-    for (size_t i = 0; i < g_scripts.size(); ++i) {
-        const ScriptFile& script = g_scripts[i];
-        if (!script.invokable) continue;
-        char key[32];
-        snprintf(key, sizeof(key), "CSI_%d", script.invokableId);
-        auto gxt = g_gxtEntries.find(UpperKey(key));
-        const std::string label = (gxt != g_gxtEntries.end()) ? Utf16ToUtf8(gxt->second) : script.displayName;
-        menuItems.push_back(cleomenu::Item{label, static_cast<int>(i)});
-    }
-    cleomenu::SetBuiltinItems(menuItems);
     logger->Info("CLEO: discovered %u scripts (%d invokable, %u auto-start); %u FXT files",
                  static_cast<unsigned>(g_scripts.size()), invokableId, static_cast<unsigned>(g_autostart.size()),
                  static_cast<unsigned>(g_fxtPaths.size()));
@@ -629,6 +640,33 @@ bool HandleCleoMenuOpcode(RunningScript* script, uint16_t opcode) {
     int32_t* output = nullptr;
 
     switch (opcode) {
+        case 0x0DD0: { // get_label_addr
+            if (!ReadNextArgument(script, cursor, first, &output) ||
+                !ReadNextArgument(script, cursor, second))
+                return StopMalformedCleoOpcode(script, opcode);
+            const intptr_t offset = static_cast<intptr_t>(second);
+            *output = static_cast<int32_t>(static_cast<uint32_t>(
+                reinterpret_cast<uintptr_t>(script->baseIP + offset)));
+            script->currentIP = cursor;
+            return true;
+        }
+        case 0x0DDC: { // set_mutex_var
+            if (!ReadNextArgument(script, cursor, first) ||
+                !ReadNextArgument(script, cursor, second))
+                return StopMalformedCleoOpcode(script, opcode);
+            g_mutexVars[static_cast<uint32_t>(first)] = static_cast<uint32_t>(second);
+            script->currentIP = cursor;
+            return true;
+        }
+        case 0x0DDD: { // get_mutex_var
+            if (!ReadNextArgument(script, cursor, first, &output) ||
+                !ReadNextArgument(script, cursor, second))
+                return StopMalformedCleoOpcode(script, opcode);
+            auto it = g_mutexVars.find(static_cast<uint32_t>(second));
+            *output = it == g_mutexVars.end() ? 0 : static_cast<int32_t>(it->second);
+            script->currentIP = cursor;
+            return true;
+        }
         case 0x0DF0: // show_menu_open_arrow
             cleomenu::ShowOpenArrow();
             script->currentIP = cursor;
@@ -732,10 +770,7 @@ bool HandleCleoMenuOpcode(RunningScript* script, uint16_t opcode) {
                     if (!running) selected->thread = nullptr;
                 }
                 if (running) *output = 2;
-                else {
-                    const bool restarted = selected->everStarted;
-                    *output = StartScript(selectedIndex) ? (restarted ? 1 : 0) : -1;
-                }
+                else *output = StartScript(selectedIndex) ? 0 : -1;
             }
             script->currentIP = cursor;
             return true;
@@ -854,7 +889,8 @@ int8_t HookProcessOneCommand(RunningScript* script) {
     // These are CLEO-reserved ranges, not GTA's native SCM table. Stop unsupported commands cleanly rather than
     // letting the game's dispatcher interpret an unknown CLEO opcode as an out-of-range function-table access.
     if ((opcode >= 0x0A8E && opcode <= 0x0AFF) ||
-        (opcode >= 0x0DD0 && opcode <= 0x0DDF) ||
+        (opcode >= 0x0DD0 && opcode <= 0x0DDF &&
+         opcode != 0x0DD0 && opcode != 0x0DDC && opcode != 0x0DDD) ||
         (opcode >= 0x0DE0 && opcode <= 0x0DE5) ||
         (opcode >= 0x0DEE && opcode <= 0x0DF6)) {
         logger->Print(LogP_Warn, "CLEO: opcode %04X is not implemented yet; stopping script %.8s", opcode, script->name);
@@ -868,27 +904,6 @@ void HookProcess(RunningScript* script) {
     if (g_originalProcess) g_originalProcess(script);
 }
 
-void Text(float x, float y, const char* value, float scale, const Colour& colour) {
-    if (!g_printString || !g_setColour || !g_setScale || !g_setFontStyle || !g_setProportional || !g_setEdge) return;
-    std::vector<uint16_t> converted = Utf8ToUtf16(value ? value : "");
-    Colour shadow{0, 0, 0, colour.a};
-    g_setFontStyle(1);
-    g_setProportional(1);
-    g_setEdge(1);
-    g_setScale(scale);
-    if (g_setBackground) g_setBackground(0, 0);
-    if (g_setWrap) g_setWrap(g_screenWidth ? static_cast<float>(g_screenWidth()) : 1920.0f);
-    if (g_setDropColour) g_setDropColour(&shadow);
-    g_setColour(&colour);
-    g_printString(x, y, reinterpret_cast<int16_t*>(converted.data()));
-}
-
-void Box(float left, float top, float right, float bottom, const Colour& colour) {
-    if (!g_drawRect) return;
-    Rect rect{left, top, right, bottom};
-    g_drawRect(&rect, &colour);
-}
-
 float Width() {
     const float value = g_screenWidth ? static_cast<float>(g_screenWidth()) : 0.0f;
     return value > 0.0f ? value : 1920.0f;
@@ -898,14 +913,55 @@ float Height() {
     return value > 0.0f ? value : 1080.0f;
 }
 
-void MenuDrawRect(float left, float top, float right, float bottom, const cleomenu::Colour& colour) {
-    Box(left * Width(), top * Height(), right * Width(), bottom * Height(),
-        Colour{colour.r, colour.g, colour.b, colour.a});
+void MenuDrawPoly(float tlx, float tly, float trx, float try_,
+                  float blx, float bly, float brx, float bry,
+                  const cleomenu::Colour& colour) {
+    if (!g_drawPolygon) return;
+    const Colour rgba{colour.r, colour.g, colour.b, colour.a};
+    g_drawPolygon(tlx * Width(), tly * Height(), trx * Width(), try_ * Height(),
+                  blx * Width(), bly * Height(), brx * Width(), bry * Height(), &rgba);
 }
 
-void MenuDrawText(float x, float y, const char* value, float scale, const cleomenu::Colour& colour) {
-    Text(x * Width(), y * Height(), value, scale * 0.032f * Height() / 27.0f,
-         Colour{colour.r, colour.g, colour.b, colour.a});
+void MenuDrawText(const char* value, float x, float y, cleomenu::Align align,
+                  float scaleX, float scaleY, const cleomenu::Colour& colour,
+                  cleomenu::Style style) {
+    if (!g_printString || !g_setFontStyle || !g_fontDetails) return;
+    std::vector<uint16_t> converted = Utf8ToUtf16(value ? value : "");
+    uint8_t saved[0x40];
+    memcpy(saved, g_fontDetails, sizeof(saved));
+
+    uint8_t styleValue = 2;
+    if (style == cleomenu::Style::Classic) {
+        styleValue = 3;
+        scaleX *= 1.9f;
+        scaleY *= 1.5f;
+    } else if (style == cleomenu::Style::Simple) {
+        styleValue = 2;
+        scaleX *= 1.4f;
+        scaleY *= 1.3f;
+    } else {
+        styleValue = 0;
+    }
+    g_setFontStyle(styleValue);
+
+    g_fontDetails[0x18] = align == cleomenu::Align::Left;
+    g_fontDetails[0x19] = align == cleomenu::Align::Center;
+    g_fontDetails[0x1A] = align == cleomenu::Align::Right;
+    memcpy(g_fontDetails + 0x04, &scaleX, sizeof(scaleX));
+    memcpy(g_fontDetails + 0x08, &scaleY, sizeof(scaleY));
+    const Colour rgba{colour.r, colour.g, colour.b, colour.a};
+    memcpy(g_fontDetails, &rgba, sizeof(rgba));
+    g_fontDetails[0x1B] = 0; // background
+    g_fontDetails[0x1D] = 1; // proportional
+    g_fontDetails[0x1F] = 0; // flash
+    g_fontDetails[0x36] = 1; // drop shadow
+    const uint32_t dropColour = 0xFF000000;
+    memcpy(g_fontDetails + 0x37, &dropColour, sizeof(dropColour));
+    g_fontDetails[0x3B] = 0;
+    g_fontDetails[0x3C] = 0;
+
+    g_printString(x * Width(), y * Height(), reinterpret_cast<int16_t*>(converted.data()));
+    memcpy(g_fontDetails, saved, sizeof(saved));
 }
 
 void RefreshScriptStates() {
@@ -918,10 +974,15 @@ void RefreshScriptStates() {
 
 void DrawMenu() {
     if (!g_runtimeReady.load()) return;
-    cleomenu::Draw(Width(), Height(), MenuDrawRect, MenuDrawText);
+    cleomenu::Draw(MenuDrawPoly, MenuDrawText);
 }
 
+void (*g_originalHudDraw)() = nullptr;
 void (*g_originalAfterFade)() = nullptr;
+void HookHudDrawImpl() {
+    if (g_originalHudDraw) g_originalHudDraw();
+    DrawMenu();
+}
 void HookAfterFadeImpl() {
     if (g_originalAfterFade) g_originalAfterFade();
     DrawMenu();
@@ -942,8 +1003,8 @@ void HookTick(float dt) {
 
 void HookTouch(int type, int id, int x, int y) {
     cleomenu::Touch(type, id, x, y, Width(), Height());
-    int pending = cleomenu::TakePendingBuiltinScript();
-    if (pending >= 0) g_pendingStart.store(pending);
+    if (cleomenu::TakeOpenRequest() && g_menuScriptIndex >= 0)
+        g_pendingStart.store(g_menuScriptIndex);
     if (g_originalTouch) g_originalTouch(type, id, x, y);
 }
 
@@ -958,29 +1019,19 @@ bool ResolveRuntime() {
     g_shutdownScript = Resolve<ShutdownScriptFn>("_ZN14CRunningScript18ShutdownThisScriptEv");
     g_updateCompareFlag = Resolve<UpdateCompareFlagFn>("_ZN14CRunningScript17UpdateCompareFlagEh");
     g_scriptSpace = reinterpret_cast<uint8_t*>(GameSymbol("_ZN11CTheScripts11ScriptSpaceE"));
-    g_drawRect = Resolve<DrawRectFn>("_ZN9CSprite2d8DrawRectERK5CRectRK5CRGBA");
+    g_drawPolygon = Resolve<DrawPolygonFn>("_ZN9CSprite2d13Draw2DPolygonEffffffffRK5CRGBA");
+    g_fontDetails = reinterpret_cast<uint8_t*>(GameSymbol("_ZN5CFont7DetailsE"));
     g_printString = Resolve<PrintStringFn>("_ZN5CFont11PrintStringEffPs");
-    g_setColour = Resolve<SetColourFn>("_ZN5CFont8SetColorE5CRGBA");
-    g_setDropColour = Resolve<SetColourFn>("_ZN5CFont12SetDropColorE5CRGBA");
-    g_setScale = Resolve<SetScaleFn>("_ZN5CFont8SetScaleEf");
     g_setFontStyle = Resolve<SetFontStyleFn>("_ZN5CFont12SetFontStyleEh");
-    g_setEdge = Resolve<SetEdgeFn>("_ZN5CFont7SetEdgeEa");
-    g_setProportional = Resolve<SetProportionalFn>("_ZN5CFont15SetProportionalEh");
-    g_setBackground = Resolve<SetBackgroundFn>("_ZN5CFont13SetBackgroundEhh");
-    g_setWrap = Resolve<SetWrapFn>("_ZN5CFont8SetWrapxEf");
     g_screenWidth = Resolve<ScreenFn>("_Z17OS_ScreenGetWidthv");
     g_screenHeight = Resolve<ScreenFn>("_Z18OS_ScreenGetHeightv");
-    // The menu renderer must have its complete RenderWare/HUD drawing path.
-    // Previously these symbols could be null while the module still announced
-    // itself as ready, leaving a completely invisible menu.
     const bool vmOk = g_startScript && g_localVariable && g_scriptSpace;
-    const bool drawOk = g_drawRect && g_printString && g_setColour && g_setScale &&
-                        g_setFontStyle && g_setEdge && g_setProportional;
-    logger->Info("CLEO: runtime symbols vm=%d draw=%d rect=%d text=%d colour=%d scale=%d font=%d edge=%d proportional=%d screen=%d/%d",
-                 vmOk, drawOk, !!g_drawRect, !!g_printString, !!g_setColour, !!g_setScale,
-                 !!g_setFontStyle, !!g_setEdge, !!g_setProportional, !!g_screenWidth, !!g_screenHeight);
+    const bool drawOk = g_drawPolygon && g_fontDetails && g_printString && g_setFontStyle;
+    logger->Info("CLEO: original menu renderer vm=%d draw=%d polygon=%d fontDetails=%d print=%d style=%d screen=%d/%d",
+                 vmOk, drawOk, !!g_drawPolygon, !!g_fontDetails, !!g_printString,
+                 !!g_setFontStyle, !!g_screenWidth, !!g_screenHeight);
     if (!vmOk) logger->Error("CLEO: script VM symbol set is incomplete");
-    if (!drawOk) logger->Error("CLEO: HUD drawing symbol set is incomplete; menu cannot be rendered");
+    if (!drawOk) logger->Error("CLEO: original CLEO menu drawing symbols are incomplete");
     return vmOk && drawOk;
 }
 
@@ -1012,13 +1063,21 @@ ON_MOD_LOAD() {
     // Rendering and touch are hard requirements for the built-in menu. Do not
     // report a successful load if either hook failed: that was masking the
     // exact failure mode (CLEO loaded, but no menu could ever appear/respond).
-    const bool hudHooked = HookSymbol("_ZN4CHud13DrawAfterFadeEv", (void*)HookAfterFadeImpl,
-                                      (void**)&g_originalAfterFade);
+    // The original CLEO Android menu draws from CHud::Draw. Prefer that exact
+    // render point; retain DrawAfterFade only as a target-build fallback.
+    bool hudHooked = HookSymbol("_ZN4CHud4DrawEv", (void*)HookHudDrawImpl,
+                                (void**)&g_originalHudDraw);
+    if (!hudHooked || !g_originalHudDraw) {
+        logger->Print(LogP_Warn, "CLEO: CHud::Draw unavailable; trying DrawAfterFade fallback");
+        hudHooked = HookSymbol("_ZN4CHud13DrawAfterFadeEv", (void*)HookAfterFadeImpl,
+                               (void**)&g_originalAfterFade);
+    }
     const bool touchHooked = HookSymbol("_Z14AND_TouchEventiiii", (void*)HookTouch,
                                         (void**)&g_originalTouch);
-    if (!hudHooked || !touchHooked || !g_originalAfterFade || !g_originalTouch) {
-        logger->Error("CLEO: menu disabled; required HUD/touch hook unavailable (hud=%d touch=%d originals=%d/%d)",
-                      hudHooked, touchHooked, !!g_originalAfterFade, !!g_originalTouch);
+    const bool hudOriginal = g_originalHudDraw || g_originalAfterFade;
+    if (!hudHooked || !touchHooked || !hudOriginal || !g_originalTouch) {
+        logger->Error("CLEO: original menu disabled; required HUD/touch hook unavailable (hud=%d touch=%d)",
+                      hudHooked, touchHooked);
         return;
     }
 
@@ -1033,6 +1092,10 @@ ON_MOD_LOAD() {
                  processHooked, tickHooked, keyboardHooked);
 
     ScanScripts();
+    if (g_menuScriptIndex < 0) {
+        logger->Error("CLEO: embedded original CLEO menu script is unavailable");
+        return;
+    }
     g_runtimeStartMs = NowMs();
     cleomenu::ShowOpenArrow();
     // CLEO's GXT hook supplies CSI_n labels and strings loaded from user .fxt files.
