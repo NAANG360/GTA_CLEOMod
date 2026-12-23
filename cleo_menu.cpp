@@ -269,6 +269,7 @@ void Touch(int type, int fingerId, int x, int y, float screenWidth, float screen
     } else if (type == 3) { // HOLD
         finger.x = nx;
         finger.y = ny;
+        g_pointTimes[point] = now;
     } else if (type == 1) { // UP
         finger.x = nx;
         finger.y = ny;
@@ -292,6 +293,8 @@ void Touch(int type, int fingerId, int x, int y, float screenWidth, float screen
                 }
             }
         } else if (g_open && g_builtin && g_candidate == -2) {
+            Close();
+        } else if (g_open && g_builtin && finger.startY - ny > 0.10f && elapsed < 1600) {
             Close();
         }
         g_candidate = -1;
