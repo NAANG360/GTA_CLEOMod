@@ -168,6 +168,7 @@ LocalVariableFn g_localVariable = nullptr;
 DrawRectFn g_drawRect = nullptr;
 DrawPolygonFn g_drawPolygon = nullptr;
 uint8_t* g_fontDetails = nullptr;
+uint8_t* g_rsGlobal = nullptr;
 PrintStringFn g_printString = nullptr;
 SetColourFn g_setColour = nullptr;
 SetColourFn g_setDropColour = nullptr;
@@ -905,10 +906,20 @@ void HookProcess(RunningScript* script) {
 }
 
 float Width() {
+    if (g_rsGlobal) {
+        int32_t value = 0;
+        memcpy(&value, g_rsGlobal + 4, sizeof(value)); // original CLEO SA RsGlobal width
+        if (value > 0) return static_cast<float>(value);
+    }
     const float value = g_screenWidth ? static_cast<float>(g_screenWidth()) : 0.0f;
     return value > 0.0f ? value : 1920.0f;
 }
 float Height() {
+    if (g_rsGlobal) {
+        int32_t value = 0;
+        memcpy(&value, g_rsGlobal + 8, sizeof(value)); // original CLEO SA RsGlobal height
+        if (value > 0) return static_cast<float>(value);
+    }
     const float value = g_screenHeight ? static_cast<float>(g_screenHeight()) : 0.0f;
     return value > 0.0f ? value : 1080.0f;
 }
@@ -1019,15 +1030,17 @@ bool ResolveRuntime() {
     g_scriptSpace = reinterpret_cast<uint8_t*>(GameSymbol("_ZN11CTheScripts11ScriptSpaceE"));
     g_drawPolygon = Resolve<DrawPolygonFn>("_ZN9CSprite2d13Draw2DPolygonEffffffffRK5CRGBA");
     g_fontDetails = reinterpret_cast<uint8_t*>(GameSymbol("_ZN5CFont7DetailsE"));
+    g_rsGlobal = reinterpret_cast<uint8_t*>(GameSymbol("RsGlobal"));
     g_printString = Resolve<PrintStringFn>("_ZN5CFont11PrintStringEffPs");
     g_setFontStyle = Resolve<SetFontStyleFn>("_ZN5CFont12SetFontStyleEh");
     g_screenWidth = Resolve<ScreenFn>("_Z17OS_ScreenGetWidthv");
     g_screenHeight = Resolve<ScreenFn>("_Z18OS_ScreenGetHeightv");
     const bool vmOk = g_startScript && g_localVariable && g_scriptSpace;
-    const bool drawOk = g_drawPolygon && g_fontDetails && g_printString && g_setFontStyle;
-    logger->Info("CLEO: original menu renderer vm=%d draw=%d polygon=%d fontDetails=%d print=%d style=%d screen=%d/%d",
+    const bool dimensionsOk = g_rsGlobal || (g_screenWidth && g_screenHeight);
+    const bool drawOk = g_drawPolygon && g_fontDetails && g_printString && g_setFontStyle && dimensionsOk;
+    logger->Info("CLEO: original menu renderer vm=%d draw=%d polygon=%d fontDetails=%d print=%d style=%d RsGlobal=%d screen=%d/%d",
                  vmOk, drawOk, !!g_drawPolygon, !!g_fontDetails, !!g_printString,
-                 !!g_setFontStyle, !!g_screenWidth, !!g_screenHeight);
+                 !!g_setFontStyle, !!g_rsGlobal, !!g_screenWidth, !!g_screenHeight);
     if (!vmOk) logger->Error("CLEO: script VM symbol set is incomplete");
     if (!drawOk) logger->Error("CLEO: original CLEO menu drawing symbols are incomplete");
     return vmOk && drawOk;
