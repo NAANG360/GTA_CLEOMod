@@ -889,8 +889,14 @@ void Box(float left, float top, float right, float bottom, const Colour& colour)
     g_drawRect(&rect, &colour);
 }
 
-float Width() { return g_screenWidth ? static_cast<float>(g_screenWidth()) : 1920.0f; }
-float Height() { return g_screenHeight ? static_cast<float>(g_screenHeight()) : 1080.0f; }
+float Width() {
+    const float value = g_screenWidth ? static_cast<float>(g_screenWidth()) : 0.0f;
+    return value > 0.0f ? value : 1920.0f;
+}
+float Height() {
+    const float value = g_screenHeight ? static_cast<float>(g_screenHeight()) : 0.0f;
+    return value > 0.0f ? value : 1080.0f;
+}
 
 void MenuDrawRect(float left, float top, float right, float bottom, const cleomenu::Colour& colour) {
     Box(left * Width(), top * Height(), right * Width(), bottom * Height(),
