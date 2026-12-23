@@ -912,18 +912,31 @@ void HookProcess(RunningScript* script) {
 }
 
 float Width() {
-    // CLEO Android's touch hook scales coordinates with the game's windowSize.
-    // Using RsGlobal here mismatched the input coordinate space on mobile.
-    if (g_windowSize && static_cast<int32_t>(g_windowSize[0]) > 0)
-        return static_cast<float>(g_windowSize[0]);
+    if (g_rsGlobal) {
+        int32_t value = 0;
+        memcpy(&value, g_rsGlobal + 4, sizeof(value));
+        if (value > 0) return static_cast<float>(value);
+    }
     const float value = g_screenWidth ? static_cast<float>(g_screenWidth()) : 0.0f;
     return value > 0.0f ? value : 1920.0f;
 }
 float Height() {
-    if (g_windowSize && static_cast<int32_t>(g_windowSize[1]) > 0)
-        return static_cast<float>(g_windowSize[1]);
+    if (g_rsGlobal) {
+        int32_t value = 0;
+        memcpy(&value, g_rsGlobal + 8, sizeof(value));
+        if (value > 0) return static_cast<float>(value);
+    }
     const float value = g_screenHeight ? static_cast<float>(g_screenHeight()) : 0.0f;
     return value > 0.0f ? value : 1080.0f;
+}
+
+// Input events use GTA's windowSize, matching CLEO Android's original
+// AND_TouchEvent hook. Keep this separate from the menu renderer dimensions.
+float TouchWidth() {
+    return g_windowSize && g_windowSize[0] ? static_cast<float>(g_windowSize[0]) : Width();
+}
+float TouchHeight() {
+    return g_windowSize && g_windowSize[1] ? static_cast<float>(g_windowSize[1]) : Height();
 }
 
 void MenuDrawPoly(float tlx, float tly, float trx, float try_,
@@ -1015,7 +1028,7 @@ void HookTick(float dt) {
 }
 
 void HookTouch(int type, int id, int x, int y) {
-    cleomenu::Touch(type, id, x, y, Width(), Height());
+    cleomenu::Touch(type, id, x, y, TouchWidth(), TouchHeight());
     if (g_originalTouch) g_originalTouch(type, id, x, y);
 }
 
@@ -1039,11 +1052,11 @@ bool ResolveRuntime() {
     g_screenWidth = Resolve<ScreenFn>("_Z17OS_ScreenGetWidthv");
     g_screenHeight = Resolve<ScreenFn>("_Z18OS_ScreenGetHeightv");
     const bool vmOk = g_startScript && g_localVariable && g_scriptSpace;
-    const bool dimensionsOk = g_windowSize || (g_screenWidth && g_screenHeight);
+    const bool dimensionsOk = g_rsGlobal || (g_screenWidth && g_screenHeight);
     const bool drawOk = g_drawPolygon && g_fontDetails && g_printString && g_setFontStyle && dimensionsOk;
-    logger->Info("CLEO: original menu renderer vm=%d draw=%d polygon=%d fontDetails=%d print=%d style=%d windowSize=%d screen=%d/%d",
+    logger->Info("CLEO: original menu renderer vm=%d draw=%d polygon=%d fontDetails=%d print=%d style=%d RsGlobal=%d windowSize=%d screen=%d/%d",
                  vmOk, drawOk, !!g_drawPolygon, !!g_fontDetails, !!g_printString,
-                 !!g_setFontStyle, !!g_windowSize, !!g_screenWidth, !!g_screenHeight);
+                 !!g_setFontStyle, !!g_rsGlobal, !!g_windowSize, !!g_screenWidth, !!g_screenHeight);
     if (!vmOk) logger->Error("CLEO: script VM symbol set is incomplete");
     if (!drawOk) logger->Error("CLEO: original CLEO menu drawing symbols are incomplete");
     return vmOk && drawOk;
