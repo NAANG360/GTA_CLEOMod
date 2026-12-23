@@ -673,8 +673,7 @@ bool HandleCleoMenuOpcode(RunningScript* script, uint16_t opcode) {
             return true;
         }
         case 0x0DF0: // show_menu_open_arrow
-            cleomenu::ShowOpenArrow();
-            script->currentIP = cursor;
+                    script->currentIP = cursor;
             return true;
         case 0x0DF1: // hide_menu_open_arrow
             cleomenu::HideOpenArrow();
