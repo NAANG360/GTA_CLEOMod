@@ -60,5 +60,11 @@ int main() {
     Touch(1, 1, 850, 500, 1000.0f, 1000.0f); // point 6
     assert(PointSlideDone(5, 6, 0, 1000));
 
+    MenuButtonEvent(true);
+    assert(MenuButtonState());
+    assert(MenuButtonPressedTimed(0));
+    MenuButtonEvent(false);
+    assert(!MenuButtonState());
+
     return 0;
 }
