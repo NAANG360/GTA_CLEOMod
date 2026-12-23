@@ -40,6 +40,7 @@ constexpr size_t kExternalOffset = 0x117;
 constexpr size_t kCondOffset = 0x115;
 constexpr size_t kMaxScriptBytes = 4 * 1024 * 1024;
 constexpr size_t kScriptSpaceSize = 1024 * 1024;
+constexpr size_t kMaxGameScriptThreads = 96;
 
 struct RunningScript {
     void* next;
@@ -160,6 +161,7 @@ bool VerifyTargetBuild() {
 }
 
 StartScriptFn g_startScript = nullptr;
+RunningScript** g_idleScriptsHead = nullptr;
 ProcessFn g_originalProcess = nullptr;
 ProcessOneCommandFn g_originalProcessOneCommand = nullptr;
 ShutdownScriptFn g_shutdownScript = nullptr;
@@ -194,6 +196,7 @@ std::atomic<int> g_pendingStart{-1};
 int g_menuScriptIndex = -1;
 std::unordered_map<uint32_t, uint32_t> g_mutexVars;
 std::atomic<bool> g_runtimeReady{false};
+std::atomic<bool> g_idleExhaustionLogged{false};
 uint64_t g_runtimeStartMs = 0;
 std::unordered_map<std::string, std::vector<uint16_t>> g_gxtEntries;
 using TextGetFn = uint16_t* (*)(void*, const char*);
@@ -458,8 +461,23 @@ void ScanScripts() {
                  static_cast<unsigned>(g_fxtPaths.size()));
 }
 
+size_t IdleScriptCount() {
+    if (!g_idleScriptsHead) return 0;
+    size_t count = 0;
+    RunningScript* current = *g_idleScriptsHead;
+    while (current && count < kMaxGameScriptThreads) {
+        ++count;
+        current = static_cast<RunningScript*>(current->next);
+    }
+    return count;
+}
+
+bool HasIdleScriptSlot() {
+    return g_idleScriptsHead && *g_idleScriptsHead;
+}
+
 bool StartScript(size_t index) {
-    if (index >= g_scripts.size() || !g_startScript) return false;
+    if (index >= g_scripts.size() || !g_startScript || !g_idleScriptsHead) return false;
     ScriptFile& file = g_scripts[index];
     // Defensive boundary: the supported game's StartNewScript crashes on a
     // null bytecode pointer instead of rejecting it. Keep this check here even
@@ -474,7 +492,19 @@ bool StartScript(size_t index) {
         if (*reinterpret_cast<uint8_t*>(static_cast<uint8_t*>(file.thread) + 0x114) != 0) return true;
         file.thread = nullptr;
     }
-    uint8_t* thread = g_startScript(file.code.get());
+    // The no-index GTA SA overload dereferences pIdleScripts without checking it.
+    // The caller can exhaust the game's fixed 96-thread pool, especially when
+    // several .csa files are queued for autostart. Never call it with no idle slot.
+    const size_t idleCount = IdleScriptCount();
+    if (idleCount == 0) {
+        logger->Print(LogP_Warn, "CLEO: deferred %s: GTA SA has no idle script threads available",
+                      file.name.c_str());
+        return false;
+    }
+    uint8_t* const code = file.code.get();
+    logger->Info("CLEO: starting %s (code=%p size=%zu idleThreads=%zu)",
+                 file.name.c_str(), code, file.size, idleCount);
+    uint8_t* thread = g_startScript(code);
     if (!thread) {
         logger->Print(LogP_Warn, "CLEO: game refused script %s", file.name.c_str());
         return false;
@@ -1038,11 +1068,27 @@ void HookTick(float dt) {
     RefreshScriptStates();
     if (g_nextAutoStart < g_autostart.size() && NowMs() >= g_runtimeStartMs + 3000) {
         while (g_nextAutoStart < g_autostart.size()) {
+            if (!HasIdleScriptSlot()) {
+                if (!g_idleExhaustionLogged.exchange(true)) {
+                    logger->Print(LogP_Warn,
+                                  "CLEO: autostart paused: no idle GTA script threads (%zu scripts remain)",
+                                  g_autostart.size() - g_nextAutoStart);
+                }
+                break;
+            }
+            g_idleExhaustionLogged.store(false);
             StartScript(g_autostart[g_nextAutoStart++]);
         }
     }
     int pending = g_pendingStart.exchange(-1);
-    if (pending >= 0) StartScript(static_cast<size_t>(pending));
+    if (pending >= 0) {
+        if (HasIdleScriptSlot()) {
+            g_idleExhaustionLogged.store(false);
+            StartScript(static_cast<size_t>(pending));
+        } else {
+            g_pendingStart.store(pending);
+        }
+    }
 }
 
 void HookTouch(int type, int id, int x, int y) {
@@ -1057,6 +1103,8 @@ void HookKeyboard(bool pressed, int32_t id, int32_t value, bool isGamepad) {
 
 bool ResolveRuntime() {
     g_startScript = Resolve<StartScriptFn>("_ZN11CTheScripts14StartNewScriptEPh");
+    g_idleScriptsHead = reinterpret_cast<RunningScript**>(
+        GameSymbol("_ZN11CTheScripts12pIdleScriptsE"));
     g_localVariable = Resolve<LocalVariableFn>("_ZN14CRunningScript25GetPointerToLocalVariableEj");
     g_shutdownScript = Resolve<ShutdownScriptFn>("_ZN14CRunningScript18ShutdownThisScriptEv");
     g_updateCompareFlag = Resolve<UpdateCompareFlagFn>("_ZN14CRunningScript17UpdateCompareFlagEh");
@@ -1069,12 +1117,14 @@ bool ResolveRuntime() {
     g_setFontStyle = Resolve<SetFontStyleFn>("_ZN5CFont12SetFontStyleEh");
     g_screenWidth = Resolve<ScreenFn>("_Z17OS_ScreenGetWidthv");
     g_screenHeight = Resolve<ScreenFn>("_Z18OS_ScreenGetHeightv");
-    const bool vmOk = g_startScript && g_localVariable && g_scriptSpace;
+    const bool idleListOk = g_idleScriptsHead != nullptr;
+    const bool vmOk = g_startScript && g_localVariable && g_scriptSpace && idleListOk;
     const bool dimensionsOk = g_rsGlobal || (g_screenWidth && g_screenHeight);
     const bool drawOk = g_drawPolygon && g_fontDetails && g_printString && g_setFontStyle && dimensionsOk;
-    logger->Info("CLEO: original menu renderer vm=%d draw=%d polygon=%d fontDetails=%d print=%d style=%d RsGlobal=%d windowSize=%d screen=%d/%d",
-                 vmOk, drawOk, !!g_drawPolygon, !!g_fontDetails, !!g_printString,
+    logger->Info("CLEO: original menu renderer vm=%d idleList=%d draw=%d polygon=%d fontDetails=%d print=%d style=%d RsGlobal=%d windowSize=%d screen=%d/%d",
+                 vmOk, idleListOk, drawOk, !!g_drawPolygon, !!g_fontDetails, !!g_printString,
                  !!g_setFontStyle, !!g_rsGlobal, !!g_windowSize, !!g_screenWidth, !!g_screenHeight);
+    if (!idleListOk) logger->Error("CLEO: pIdleScripts symbol is missing; refusing unsafe script startup");
     if (!vmOk) logger->Error("CLEO: script VM symbol set is incomplete");
     if (!drawOk) logger->Error("CLEO: original CLEO menu drawing symbols are incomplete");
     return vmOk && drawOk;
