@@ -58,7 +58,7 @@ int main() {
     assert(PointTouched(5));
     assert(PointTouchedTimed(5, 0));
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
-    Touch(1, 1, 850, 500, 1000.0f, 1000.0f); // point 6
+    Touch(1, 1, 500, 850, 1000.0f, 1000.0f); // point 6
     assert(PointSlideDone(5, 6, 0, 1000));
 
     MenuButtonEvent(true);
