@@ -3,6 +3,8 @@
 #include <cassert>
 #include <cstdint>
 #include <string>
+#include <chrono>
+#include <thread>
 #include <vector>
 
 using namespace cleomenu;
@@ -21,6 +23,7 @@ int main() {
     // The original CLEO Android menu opens on the center-top -> center-bottom
     // 3x3 touch-grid slide used by its embedded sa_menu_script.
     Touch(2, 0, 500, 100, 1000.0f, 1000.0f); // point 4
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
     Touch(1, 0, 500, 800, 1000.0f, 1000.0f); // point 6
     assert(TakeOpenRequest());
     assert(!TakeOpenRequest());
@@ -54,6 +57,7 @@ int main() {
     Touch(2, 1, 500, 500, 1000.0f, 1000.0f); // point 5
     assert(PointTouched(5));
     assert(PointTouchedTimed(5, 0));
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
     Touch(1, 1, 850, 500, 1000.0f, 1000.0f); // point 6
     assert(PointSlideDone(5, 6, 0, 1000));
 
