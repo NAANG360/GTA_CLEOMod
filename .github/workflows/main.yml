@@ -32,7 +32,12 @@ jobs:
         uses: nttld/setup-ndk@v1
         with:
           ndk-version: r24
-          local-cache: true
+          local-cache: false
+
+      - name: Verify NDK host compiler
+        run: |
+          test -x "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++"
+          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++" --version
 
       - name: Build 64-bit module
         run: ndk-build NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=./Android.mk NDK_APPLICATION_MK=./Application.mk NDK_DEBUG=0 -j2
