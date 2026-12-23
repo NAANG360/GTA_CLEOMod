@@ -263,9 +263,14 @@ void ScanScripts() {
     ScanDirectory("/sdcard/cleo/sa");
     const char* appData = aml->GetAndroidDataPath();
     if (appData && *appData) {
-        ScanDirectory(JoinPath(appData, "cleo"));
-        ScanDirectory(JoinPath(appData, "cleo/sa"));
-        ScanDirectory(JoinPath(appData, "files/cleo/sa"));
+        std::string filesRoot(appData);
+        ScanDirectory(JoinPath(filesRoot, "cleo"));
+        ScanDirectory(JoinPath(filesRoot, "cleo/sa"));
+        if (filesRoot.size() >= 6 && filesRoot.compare(filesRoot.size() - 6, 6, "/files") == 0) {
+            std::string packageRoot = filesRoot.substr(0, filesRoot.size() - 6);
+            ScanDirectory(JoinPath(packageRoot, "cleo"));
+            ScanDirectory(JoinPath(packageRoot, "cleo/sa"));
+        }
     }
     logger->Info("CLEO: %u scripts discovered", static_cast<unsigned>(g_scripts.size()));
 }
@@ -347,12 +352,14 @@ Argument ReadArgument(RunningScript* script, uint8_t* arg, bool output) {
 bool HandleArithmetic(RunningScript* script, uint16_t opcode) {
     uint8_t* ip = script->currentIP;
     if (!ip) return false;
-    Argument out = ReadArgument(script, ip + 2, true);
-    if (!out.valid || !out.variable) return false;
-    Argument lhs = ReadArgument(script, out.next, false);
+    // SCM declaration: %3d% = %1d% operator %2d%; the first two encoded
+    // parameters are inputs and the third is the destination variable.
+    Argument lhs = ReadArgument(script, ip + 2, false);
     if (!lhs.valid) return false;
     Argument rhs = ReadArgument(script, lhs.next, false);
     if (!rhs.valid) return false;
+    Argument out = ReadArgument(script, rhs.next, true);
+    if (!out.valid || !out.variable) return false;
     uint32_t a = static_cast<uint32_t>(lhs.value);
     uint32_t b = static_cast<uint32_t>(rhs.value);
     int32_t value = 0;
@@ -363,7 +370,7 @@ bool HandleArithmetic(RunningScript* script, uint16_t opcode) {
         case 0x0A91:
             if (rhs.value == 0) {
                 *out.variable = 0;
-                script->currentIP = rhs.next;
+                script->currentIP = out.next;
                 return true;
             }
             value = lhs.value / rhs.value;
@@ -371,7 +378,7 @@ bool HandleArithmetic(RunningScript* script, uint16_t opcode) {
         default: return false;
     }
     *out.variable = value;
-    script->currentIP = rhs.next;
+    script->currentIP = out.next;
     return true;
 }
 
@@ -443,6 +450,19 @@ void Box(float left, float top, float right, float bottom, const Colour& colour)
 float Width() { return g_screenWidth ? static_cast<float>(g_screenWidth()) : 1920.0f; }
 float Height() { return g_screenHeight ? static_cast<float>(g_screenHeight()) : 1080.0f; }
 
+int VisibleStart() {
+    int selected = g_selected.load();
+    return std::max(0, std::min(selected - kMenuRows / 2,
+                                std::max(0, static_cast<int>(g_scripts.size()) - kMenuRows)));
+}
+
+void RefreshScriptStates() {
+    for (ScriptFile& script : g_scripts) {
+        if (script.thread && *reinterpret_cast<uint8_t*>(static_cast<uint8_t*>(script.thread) + 0x114) == 0)
+            script.thread = nullptr;
+    }
+}
+
 void DrawMenu() {
     if (!g_menuOpen.load() || !g_runtimeReady.load()) return;
     float w = Width(), h = Height();
@@ -456,8 +476,7 @@ void DrawMenu() {
     Text(left + 22 * unit, top + 12 * unit, "CLEO 64 - GTA SAN ANDREAS", 0.032f * h / 27.0f, white);
     int count = static_cast<int>(std::min<size_t>(kMenuRows, g_scripts.size()));
     int selectedIndex = g_selected.load();
-    int first = std::max(0, std::min(selectedIndex - kMenuRows / 2,
-                                     std::max(0, static_cast<int>(g_scripts.size()) - kMenuRows)));
+    int first = VisibleStart();
     for (int row = 0; row < count; ++row) {
         int index = first + row;
         float y = top + rowH * (row + 1);
@@ -504,6 +523,7 @@ void ApplyTrainFreeze() {
 void HookTick(float dt) {
     if (g_originalTick) g_originalTick(dt);
     if (!g_runtimeReady.load()) return;
+    RefreshScriptStates();
     if (g_nextAutoStart < g_autostart.size()) {
         StartScript(g_autostart[g_nextAutoStart++]);
     }
@@ -535,7 +555,7 @@ void HookTouch(int type, int id, int x, int y) {
                 int row = static_cast<int>((y - (top + rowH)) / rowH);
                 int visible = static_cast<int>(std::min<size_t>(kMenuRows, g_scripts.size()));
                 if (x > w * 0.18f && x < w * 0.82f && row >= 0 && row < visible) {
-                    int selected = std::max(0, std::min(static_cast<int>(g_scripts.size()) - 1, row));
+                    int selected = std::max(0, std::min(static_cast<int>(g_scripts.size()) - 1, VisibleStart() + row));
                     g_selected.store(selected);
                     g_pressedRow = selected;
                 }

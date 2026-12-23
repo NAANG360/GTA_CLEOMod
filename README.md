@@ -10,7 +10,7 @@ GitHub Actions builds `libs/arm64-v8a/libCLEOMod.so` with Android NDK r24, C++17
 
 - AML-native module bootstrap and symbol-based hooks against `libGame.so` (with `libGTASA.so` fallback).
 - Native 64-bit `CRunningScript` layout assertions for the 2.11.311 build.
-- `.csa` auto-start and `.csi` menu-invoked script discovery from `/sdcard/cleo/sa/`, `Android/data/<package>/files/cleo/`, `Android/data/<package>/files/cleo/sa/`.
+- `.csa` auto-start and `.csi` menu-invoked script discovery from `/sdcard/cleo/sa/`, `Android/data/<package>/cleo/`, and `Android/data/<package>/files/cleo/` / `files/cleo/sa/` fallbacks.
 - Swipe-down classic-style script menu rendered through the game's HUD/font functions.
 - Initial native handlers for `0A8E`-`0A91` arithmetic, `0A93` script termination and `0AFF` compare flag. Ordinary game SCM opcodes are delegated to the game's own VM.
 - Optional train freeze toggle for train vehicle subclass 6.
