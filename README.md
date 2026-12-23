@@ -1,24 +1,32 @@
-# CLEO 64-bit for GTA: San Andreas Android
+# CLEO Android menu/runtime port for GTA: San Andreas
 
-A clean-room AML module targeting **GTA: San Andreas Android 2.11.311 (`arm64-v8a`)**, including SA:COOP's AML 1.5 runtime. This branch does not load Alexander Blade's old 32-bit `libcleo.so` and does not use the old ARM32 CLEO binary offsets or Thumb trampoline.
+This branch targets **GTA: San Andreas Android 2.11.311 (`arm64-v8a`)** with SA:COOP's AML 1.5 runtime. It replaces the old embedded 32-bit ARM binary and ARM32-specific hooks with an AML-native 64-bit module. The work is on the existing `feature/arm64-gta-sa-classic-menu` branch of this repository.
 
-## Build
+## Menu behavior implemented
 
-GitHub Actions builds `libs/arm64-v8a/libCLEOMod.so` with Android NDK r24, C++17 and Android API 21+. Pushes to `feature/arm64-gta-sa-classic-menu` start the build. Download the `CLEOMod-arm64-v8a` artifact and install the library in the AML `mods` directory.
+- `.csa` files are auto-start scripts; they are started after the game's initial three-second delay.
+- `.csi` files are invokable scripts and appear in the CLEO menu; they are not auto-started.
+- The menu opens with CLEO's top-centre downward swipe gesture.
+- The menu has the classic blue translucent panel, title and close action, eight rows per page, left/right page navigation, and a page counter.
+- Script names are normalized to readable lower-case labels (`gtasa.car_spawner.csi` becomes `car spawner`).
+- `.fxt` files are parsed and can override the generated `CSI_n` labels.
+- CLEO menu commands `0DF0`–`0DF6` are handled, including script-created menus (`0DF2`), delete (`0DF3`), touch result (`0DF4`), active item (`0DF5`/`0DF6`), and open-arrow control (`0DF0`/`0DF1`).
+- Invokable-script commands `0DEE` and `0DEF`, touch-point/slide commands `0DE0`/`0DE1`, and the menu/PSP state commands `0DE2`–`0DE5` are routed through the menu runtime. PSP controls and the physical menu-button state return false on Android.
+- The legacy `00E1`/`80E1` touch-point test encoding is intercepted for CLEO scripts.
+- Menu state and touch interactions have a host-side automated test in CI.
 
-## Current runtime foundation
+## Runtime coverage and limitations
 
-- AML-native module bootstrap and symbol-based hooks against `libGame.so` (with `libGTASA.so` fallback).
-- Native 64-bit `CRunningScript` layout assertions for the 2.11.311 build.
-- `.csa` auto-start and `.csi` menu-invoked script discovery from `/sdcard/cleo/sa/`, `Android/data/<package>/cleo/`, and `Android/data/<package>/files/cleo/` / `files/cleo/sa/` fallbacks.
-- Swipe-down classic-style script menu rendered through the game's HUD/font functions.
-- Initial native handlers for `0A8E`-`0A91` arithmetic, `0A93` script termination and `0AFF` compare flag. Ordinary game SCM opcodes are delegated to the game's own VM.
-- Optional train freeze toggle for train vehicle subclass 6.
+This is a targeted menu/runtime port, **not a complete replacement for every CLEO Android opcode or plugin ABI**. The current implementation also contains the initial arithmetic handlers `0A8E`–`0A91`, script termination `0A93`, and compare flag `0AFF`. Most other CLEO opcode families, including `0DD0`–`0DDE`, are not implemented yet; an unsupported reserved opcode terminates its script rather than being passed into GTA's native opcode dispatcher.
 
-## Compatibility status
+The module has not been verified in a live game session on the target device. GitHub Actions proves the source compiles to an ELF64 AArch64 AML library and runs the isolated menu-state tests; it does **not** prove that every target symbol, in-game font call, script, or touch path behaves correctly on-device. Do not treat this as a final tested CLEO release until it has been installed and exercised in GTA SA / SA:COOP. The experimental train-freeze toggle has been removed.
 
-This is the first clean-room 64-bit runtime build, **not a full drop-in implementation of every legacy CLEO opcode**. Unsupported CLEO-reserved opcodes in `0A8E`-`0AFF` and `0DD0`-`0DDF` terminate the affected script with a warning rather than entering the game's unknown opcode dispatch. File-format edge cases, broad opcode coverage, custom GXT label registration and on-device mission testing remain to be completed. Test on a backed-up game install and only use scripts from trusted sources.
+## Build and install
+
+GitHub Actions builds `libs/arm64-v8a/libCLEOMod.so` with Android NDK r24, C++17, and Android API 21+. Pushes to `feature/arm64-gta-sa-classic-menu` start the workflow. Install the generated library in the AML `mods` directory for the game.
+
+Scripts and FXT files are scanned from `/sdcard/cleo/sa/`, `Android/data/<package>/cleo/`, and the `files/cleo/` / `files/cleo/sa/` fallbacks beneath the game's Android data directory.
 
 ## Target verification
 
-The intended SA:COOP target is GTA SA 2.11.311 with `libGame.so` GNU Build ID `84a3af6e60203efe45dc9f06b77ce5ca9e9dacc9`. The runtime requires the corresponding exported script VM, HUD and touch symbols.
+The intended target is GTA SA 2.11.311 with `libGame.so` GNU Build ID `84a3af6e60203efe45dc9f06b77ce5ca9e9dacc9`. The module refuses to install hooks if a different or unidentified game binary is loaded.
