@@ -970,10 +970,18 @@ bool ResolveRuntime() {
     g_setWrap = Resolve<SetWrapFn>("_ZN5CFont8SetWrapxEf");
     g_screenWidth = Resolve<ScreenFn>("_Z17OS_ScreenGetWidthv");
     g_screenHeight = Resolve<ScreenFn>("_Z18OS_ScreenGetHeightv");
-    bool ok = g_startScript && g_localVariable && g_scriptSpace;
-    logger->Info("CLEO: runtime symbols start=%d locals=%d scriptspace=%d shutdown=%d compare=%d",
-                 !!g_startScript, !!g_localVariable, !!g_scriptSpace, !!g_shutdownScript, !!g_updateCompareFlag);
-    return ok;
+    // The menu renderer must have its complete RenderWare/HUD drawing path.
+    // Previously these symbols could be null while the module still announced
+    // itself as ready, leaving a completely invisible menu.
+    const bool vmOk = g_startScript && g_localVariable && g_scriptSpace;
+    const bool drawOk = g_drawRect && g_printString && g_setColour && g_setScale &&
+                        g_setFontStyle && g_setEdge && g_setProportional;
+    logger->Info("CLEO: runtime symbols vm=%d draw=%d rect=%d text=%d colour=%d scale=%d font=%d edge=%d proportional=%d screen=%d/%d",
+                 vmOk, drawOk, !!g_drawRect, !!g_printString, !!g_setColour, !!g_setScale,
+                 !!g_setFontStyle, !!g_setEdge, !!g_setProportional, !!g_screenWidth, !!g_screenHeight);
+    if (!vmOk) logger->Error("CLEO: script VM symbol set is incomplete");
+    if (!drawOk) logger->Error("CLEO: HUD drawing symbol set is incomplete; menu cannot be rendered");
+    return vmOk && drawOk;
 }
 
 }  // namespace
@@ -1001,11 +1009,28 @@ ON_MOD_LOAD() {
         logger->Error("CLEO: cannot hook ProcessOneCommand");
         return;
     }
-    HookSymbol("_ZN14CRunningScript7ProcessEv", (void*)HookProcess, (void**)&g_originalProcess);
-    HookSymbol("_Z18OS_ApplicationTickf", (void*)HookTick, (void**)&g_originalTick);
-    HookSymbol("_ZN4CHud13DrawAfterFadeEv", (void*)HookAfterFadeImpl, (void**)&g_originalAfterFade);
-    HookSymbol("_Z14AND_TouchEventiiii", (void*)HookTouch, (void**)&g_originalTouch);
-    HookSymbol("_Z17AND_KeyboardEventbiib", (void*)HookKeyboard, (void**)&g_originalKeyboard);
+    // Rendering and touch are hard requirements for the built-in menu. Do not
+    // report a successful load if either hook failed: that was masking the
+    // exact failure mode (CLEO loaded, but no menu could ever appear/respond).
+    const bool hudHooked = HookSymbol("_ZN4CHud13DrawAfterFadeEv", (void*)HookAfterFadeImpl,
+                                      (void**)&g_originalAfterFade);
+    const bool touchHooked = HookSymbol("_Z14AND_TouchEventiiii", (void*)HookTouch,
+                                        (void**)&g_originalTouch);
+    if (!hudHooked || !touchHooked || !g_originalAfterFade || !g_originalTouch) {
+        logger->Error("CLEO: menu disabled; required HUD/touch hook unavailable (hud=%d touch=%d originals=%d/%d)",
+                      hudHooked, touchHooked, !!g_originalAfterFade, !!g_originalTouch);
+        return;
+    }
+
+    // These improve script scheduling/input but are not needed to display the menu.
+    const bool processHooked = HookSymbol("_ZN14CRunningScript7ProcessEv", (void*)HookProcess,
+                                          (void**)&g_originalProcess);
+    const bool tickHooked = HookSymbol("_Z18OS_ApplicationTickf", (void*)HookTick,
+                                       (void**)&g_originalTick);
+    const bool keyboardHooked = HookSymbol("_Z17AND_KeyboardEventbiib", (void*)HookKeyboard,
+                                           (void**)&g_originalKeyboard);
+    logger->Info("CLEO: optional hooks process=%d tick=%d keyboard=%d",
+                 processHooked, tickHooked, keyboardHooked);
 
     ScanScripts();
     g_runtimeStartMs = NowMs();
@@ -1014,5 +1039,7 @@ ON_MOD_LOAD() {
     HookSymbol("_ZN5CText3GetEPKc", reinterpret_cast<void*>(HookTextGet),
                reinterpret_cast<void**>(&g_originalTextGet));
     g_runtimeReady.store(true);
-    logger->Info("CLEO: ready; swipe from the top centre down through the screen to open the .csi menu");
+    logger->Info("CLEO: ready; HUD renderer and touch input hooks are active");
+    logger->Info("CLEO: display dimensions %.0fx%.0f; swipe down from the top-centre red OPEN CLEO MENU prompt",
+                 Width(), Height());
 }
