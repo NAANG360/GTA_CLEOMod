@@ -40,5 +40,8 @@ int GetActiveItemIndex();
 bool PointTouched(uint32_t point);
 bool PointTouchedTimed(uint32_t point, uint32_t minTimeMs);
 bool PointSlideDone(uint32_t from, uint32_t to, uint32_t minTimeMs, uint32_t maxTimeMs);
+void MenuButtonEvent(bool pressed);
+bool MenuButtonState();
+bool MenuButtonPressedTimed(uint32_t minTimeMs);
 
 } // namespace cleomenu
