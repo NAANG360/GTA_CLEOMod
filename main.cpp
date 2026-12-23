@@ -772,7 +772,10 @@ bool HandleCleoMenuOpcode(RunningScript* script, uint16_t opcode) {
                     if (!running) selected->thread = nullptr;
                 }
                 if (running) *output = 2;
-                else *output = StartScript(selectedIndex) ? 0 : -1;
+                else {
+                    const bool restarted = selected->everStarted;
+                    *output = StartScript(selectedIndex) ? (restarted ? 1 : 0) : -1;
+                }
             }
             script->currentIP = cursor;
             return true;
