@@ -1,1103 +1,621 @@
 #include <mod/amlmod.h>
 #include <mod/logger.h>
-#include <mod/config.h>
 
-#include <stdlib.h>
-#include <sys/stat.h>
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
+#include <new>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <dirent.h>
+#include <elf.h>
+#include <link.h>
 #include <fstream>
-#include <stdint.h>
-#include <dlfcn.h>
-#include <string.h>
-#include <cleohelpers.h>
+#include <memory>
+#include <string>
+#include <strings.h>
+#include <sys/stat.h>
+#include <utility>
+#include <vector>
 
-// CLEO
-#include "cleo.h"
-cleo_ifs_t* cleo = nullptr;
+MYMOD(net.naang360.cleomod, CLEO Mod for GTA SA 64-bit, 0.1.0, NAANG360)
+NEEDGAME(com.rockstargames.gtasa)
 
-#include "cleoaddon.h"
-cleo_addon_ifs_t cleo_addon_ifs;
-uint16_t FreeScriptAddonInfoId = 1; // 0 is "not assigned" (used for dumbo scripts without that info)
-ScriptAddonInfo ScriptAddonInfosStorage[ScriptAddonInfo::allocSize];
-char ScriptAddonVarStackStorage[ScriptAddonInfo::allocSize][ScriptAddonInfo::scriptStackSize] { 0 };
-std::map<std::string, uintptr_t> g_listExports;
+namespace {
 
-char g_szSavesPath[256] { 0 };
-char szCLEOVer[64] { 0 };
+constexpr size_t kThreadSize = 0x130;
+constexpr size_t kIpOffset = 0x20;
+constexpr size_t kNameOffset = 0x10;
+constexpr size_t kExternalOffset = 0x117;
+constexpr size_t kCondOffset = 0x115;
+constexpr size_t kTrainClassOffset = 0x738;
+constexpr size_t kTrainSpeedOffset = 0x75C;
+constexpr int kMaxScriptBytes = 4 * 1024 * 1024;
+constexpr int kMenuRows = 8;
 
-// SAUtils
-#include "isautils.h"
-ISAUtils* sautils = nullptr;
-
-// Size of array
-#define sizeofA(__aVar)  ((int)(sizeof(__aVar)/sizeof(__aVar[0])))
-
-MYMODCFG(net.rusjj.cleolib, CLEO Library, 2.0.1.10, Alexander Blade & RusJJ & XMDS)
-BEGIN_DEPLIST()
-    ADD_DEPENDENCY_VER(net.rusjj.aml, 1.3.0)
-END_DEPLIST()
-
-inline size_t __strlen(const char *str)
-{
-    const char* s = str;
-    while(*s) ++s;
-    return (s - str);
-}
-inline bool __ispathdel(char s)
-{
-    return (s == '\\' || s == '/');
-}
-inline void __pathback(char *str)
-{
-    const char* s = str;
-    uint16_t i = 0;
-    while(*s) ++s;
-    while(s != str)
-    {
-        if(!__ispathdel(*(--s))) break;
-    }
-    while(s != str)
-    {
-        if(__ispathdel(*(--s)))
-        {
-            i = (uint16_t)(s - str);
-        }
-        else if(i != 0) break;
-    }
-    if(i > 0) str[i] = 0;
-}
-
-// Pointers
-void* pCLEO;
-uintptr_t nCLEOAddr, nGameAddr;
-Dl_info pDLInfo;
-eGameIdent* nGameIdent;
-__attribute__((__aligned__(4))) uint8_t g_ScriptBytesBuffer[16 * 1024 * 1024] { 0 };
-
-// Configs
-ConfigEntry* pCfgCLEOLocation;
-ConfigEntry* pCfgCLEORedArrow;
-ConfigEntry* pCfgCLEOMenuColor;
-ConfigEntry* pCfgCLEOMenuArrowColor;
-ConfigEntry* pCfgCLEOMenuArrowPressedAlpha;
-
-// CLEO 2.0.1 pointers
-rgba_t* pCLEOMenuColor; // 1525C
-rgba_t* pCLEOMenuArrowColor; // 15250
-uint8_t* pCLEOArrowLastAlpha; // 2194FC
-int* pScriptsStorage; // 192E0
-int* pScriptsStorageEnd; // 192E4
-void* CLEOOpcodesStorage; // 219B20
-void** (*LookupForOpcodeFunc)(void* storage, uint16_t& opcode); // CE88
-void AddGXTLabel(const char* gxtLabel, const char* text);
-
-// Game pointers
-void** ppActiveScripts, **ppIdleScripts;
-void (*RemoveScriptFromList)(void* handle, void** list);
-void (*AddScriptToList)(void* handle, void** list);
-void (*ShutdownThisScript)(void* handle);
-void (*SetSprite2dTexture)(GTASprite2D&, const char*);
-void (*DrawSprite2d)(GTASprite2D&,float*,uint32_t*);
-void (*DrawRectSprite2d)(GTASprite2D&,float*,uint32_t*);
-void (*DrawRotatedSprite2d)(GTASprite2D&,float,float,float,float,float,float,float,float,uint32_t*);
-int (*FindTxdSlot)(const char*);
-void (*PushCurrentTxd)();
-void (*SetCurrentTxd)(int, const char*);
-void (*PopCurrentTxd)();
-GTASprite2D *ScriptSprites, *ScriptSpritesOrg;
-GTAScriptHandler* m_aDefaultOpcodeFuncs = NULL;
-int g_nMaxScriptsCount = 96;
-
-// CLEO itself
-extern unsigned char cleoData[100160];
-
-// CLEO crashlogging
-#define SCRIPTS_LOG_COUNT 32
-bool scriptDebugger = false;
-void *lastScriptHandle[SCRIPTS_LOG_COUNT] = { NULL };
-uint8_t *lastScriptPC[SCRIPTS_LOG_COUNT] =  { NULL };
-uint16_t lastScriptOp[SCRIPTS_LOG_COUNT] =  { 0x0000 };
-
-// Config-functions
-const char* pLocations[] = 
-{
-    "CLEO 2.0.1",
-    "Old CLEO",
-    "Old CLEO (+cleo)",
-    "../files/CLEO",
+struct RunningScript {
+    void* next;
+    void* prev;
+    char name[8];
+    uint8_t* baseIP;
+    uint8_t* currentIP;
+    uint8_t* stack[8];
+    uint16_t sp;
+    int32_t locals[40];
+    int32_t timers[2];
+    uint8_t isActive;
+    uint8_t condResult;
+    uint8_t useMissionCleanup;
+    uint8_t isExternal;
+    uint8_t textBlockOverride;
+    int8_t brainType;
+    uint32_t wakeTime;
+    uint16_t logicalOp;
+    uint8_t notFlag;
+    uint8_t wastedBustedCheck;
+    uint8_t wastedOrBusted;
+    int32_t sceneSkipIP;
+    uint8_t isMission;
 };
-const char* pYesNo[] = 
-{
-    "FEM_OFF",
-    "FEM_ON",
+static_assert(sizeof(RunningScript) == kThreadSize, "Unexpected GTA SA 2.11.311 script thread layout");
+static_assert(offsetof(RunningScript, currentIP) == 0x20, "currentIP offset mismatch");
+static_assert(offsetof(RunningScript, locals) == 0x6C, "locals offset mismatch");
+static_assert(offsetof(RunningScript, condResult) == kCondOffset, "condition offset mismatch");
+static_assert(offsetof(RunningScript, isMission) == 0x12C, "mission flag offset mismatch");
+
+struct ScriptFile {
+    std::string name;
+    std::string path;
+    bool autoStart = false;
+    std::unique_ptr<uint8_t[]> code;
+    size_t size = 0;
+    void* thread = nullptr;
 };
-void OnLocationChanged(int oldVal, int newVal, void* userdata)
-{
-    pCfgCLEOLocation->SetInt(newVal);
-    cfg->Save();
-}
-void OnRedArrowChanged(int oldVal, int newVal, void* userdata)
-{
-    pCfgCLEORedArrow->SetBool(newVal != 0);
-    cfg->Save();
-}
-void RemoveScript(void* handle)
-{
-    if(!handle) return;
 
-    RemoveScriptFromList(handle, ppActiveScripts);
-    if(GetAddonInfo(handle).parentThread)
-    {
-        // TODO: bring on threads?
-    }
-    else if(GetAddonInfo(handle).isCustom)
-    {
-        auto& threads = GetAddonInfo(handle).childThreads;
-        if(threads.size() > 0)
-        {
-            for(auto thread : threads)
-            {
-                RemoveScript(thread);
-            }
-            threads.clear();
-        }
+struct Rect { float left, top, right, bottom; };
+struct Colour {
+    uint8_t r, g, b, a;
+};
 
-        GetActiveFlag(handle) = false;
-        int size = GetScriptsStorageSize();
-        for(int i = 0; i < size; ++i)
-        {
-            int storageItem = *(int*)(*pScriptsStorage + i * 4);
-            if(handle == *(void**)(storageItem + 28))
-            {
-                // TODO: check if this is enough
-                *(bool*)(storageItem + 44) = false; // not launched
-                GetWakeTime(handle) = 0xFFFFFFFF;
-                return;
-            }
-        }
-    }
-    else
-    {
-        AddScriptToList(handle, ppIdleScripts);
-        if(*nGameIdent == GTASA)
-        {
-            ShutdownThisScript(handle);
-        }
-        else
-        {
-            GetActiveFlag(handle) = false;
-        }
-    }
-}
-void NoneFunctionLogic(uintptr_t) { return; }
+using StartScriptFn = uint8_t* (*)(uint8_t*);
+using ProcessFn = void (*)(RunningScript*);
+using ProcessOneCommandFn = int8_t (*)(RunningScript*);
+using ShutdownScriptFn = void (*)(RunningScript*);
+using UpdateCompareFlagFn = void (*)(RunningScript*, uint8_t);
+using LocalVariableFn = int32_t* (*)(void*, uint32_t);
+using DrawRectFn = void (*)(const Rect*, const Colour*);
+using PrintStringFn = void (*)(float, float, int16_t*);
+using SetColourFn = void (*)(const Colour*);
+using SetScaleFn = void (*)(float);
+using SetFontStyleFn = void (*)(uint8_t);
+using SetEdgeFn = void (*)(int8_t);
+using SetProportionalFn = void (*)(uint8_t);
+using SetBackgroundFn = void (*)(uint8_t, uint8_t);
+using SetWrapFn = void (*)(float);
+using ScreenFn = int (*)();
+using TouchFn = void (*)(int, int, int, int);
+using TickFn = void (*)(float);
+using VehicleFn = void* (*)(int);
 
-extern "C" __attribute__((target("thumb-mode"))) __attribute__((naked)) void Opcode0DD2_inject()
-{
-    //see https://github.com/XMDS/OP_0DD2FixAsm_call.git (cleo verison)
+void* g_gameHandle = nullptr;
 
-    __asm volatile(
-    ".thumb\n"
-        "PUSH {R4-R7, LR}\n"
-        "MOV R4, R0\n"          // R0 = pointers to the first 4 parameters of the function
-        "MOV R5, R1\n"          // R1 = function addr 
-        "MOVS R6, #0x10\n"      // It starts from R4
-        "MOVS R7, #0\n"
-        "SUB SP, #0xB8\n"       // The maximum setting of the stack is 46 parameters
-
-        "loc_1:\n"
-        "CMP R7, #0xB8\n"
-        "BEQ loc_2\n"
-        "LDR R1, [R0, R6]\n"    // Read parameters from reg in 0DD3 in cleo. It starts from R4
-        "STR.W R1, [SP, R7]\n"  // Write the extracted parameters to the stack
-        "ADDS R6, #4\n"         // Next parameter
-        "ADDS R7, #4\n"         // Stack +4 to save the next parameter
-        "B loc_1\n"
-
-        "loc_2:\n"
-        "LDR R0, [R4]\n"        // 0DD3 context_set_reg 0
-        "LDR R1, [R4, #4]\n"    // 0DD3 context_set_reg 1
-        "LDR R2, [R4, #8]\n"    // 0DD3 context_set_reg 2
-        "LDR R3, [R4, #0xC]\n"  // 0DD3 context_set_reg 3
-        "BLX R5\n"              // 0DD2 call func
-        "STR R0, [R4]\n"        // 0DD4 return value 
-        "ADD SP, #0xB8\n"
-        "POP {R4-R7, PC}\n"
-    );
-}
-
-DECL_HOOKb(CLEO_ExecuteCustomOpcode, void* handle, void** pcPointerPtr, uint16_t opcode)
-{
-    GetNotFlag(handle) = (opcode & 0x8000) != 0;
-    return CLEO_ExecuteCustomOpcode(handle, pcPointerPtr, opcode & 0x7FFF);
-}
-extern int* ScriptParams;
-void ScmCleanup();
-DECL_HOOKv(CLEO_StartScripts)
-{
-    // Reset a number of addons.
-    FreeScriptAddonInfoId = 1;
-
-    g_listExports.clear();
-    for(auto mem : gAllocationsMap)
-    {
-        free(mem);
-    } gAllocationsMap.clear();
-    for(auto file : gFilesMap)
-    {
-        fflush(file);
-        fclose(file);
-    } gFilesMap.clear();
-
-    uintptr_t basicScriptHandles = *(uintptr_t*)(nGameAddr + ValueForGame(0, 0x395C48, 0x679658));
-    for(int i = 0; i < g_nMaxScriptsCount; ++i)
-    {
-        void* handle = (void*)(basicScriptHandles + i * ValueForGame(0x88, 0x88, 0x100));
-        AssignAddonInfo(handle);
-    }
-    CLEO_StartScripts();
-}
-int g_pLastCustomScriptHandle = 0;
-DECL_HOOKb(CLEO_OnOpcodeCall, int self, uint16_t opcode)
-{
-    g_pLastCustomScriptHandle = self;
-    bool ret = CLEO_OnOpcodeCall(self, opcode);
-    
-    if(opcode == 0x0DF0)
-    {
-        // Init cleo variables
-        ScmCleanup();
-    }
-    /*if(opcode == 0x0DEF)
-    {
-        // Launch CSI script from menu
-        int len = GetScriptsStorageSize();
-        for(int i = 0; i < len; ++i)
-        {
-            int storageItem = *(int*)(*pScriptsStorage + i * 4);
-            if(storageItem && *(int*)(storageItem + 24) != -1 && *(int*)(storageItem + 24) == ScriptParams[0])
-            {
-                void* handle = *(void**)(storageItem + 28);
-                if(handle != NULL)
-                {
-                    AssignAddonInfo(handle);
-                    GetAddonInfo(handle).parentThread = NULL;
-                    GetAddonInfo(handle).isCustom = true;
-                }
-                return ret;
+struct BuildIdStatus { bool found = false; bool matches = false; };
+int CheckLoadedGameBuild(struct dl_phdr_info* info, size_t, void* opaque) {
+    if (!info || !info->dlpi_name || !strstr(info->dlpi_name, "libGame.so")) return 0;
+    BuildIdStatus* status = static_cast<BuildIdStatus*>(opaque);
+    status->found = true;
+    static const uint8_t expected[20] = {0x84, 0xa3, 0xaf, 0x6e, 0x60, 0x20, 0x3e, 0xfe, 0x45, 0xdc,
+                                         0x9f, 0x06, 0xb7, 0x7c, 0xe5, 0xca, 0x9e, 0x9d, 0xac, 0xc9};
+    for (ElfW(Half) i = 0; i < info->dlpi_phnum; ++i) {
+        const ElfW(Phdr)& ph = info->dlpi_phdr[i];
+        if (ph.p_type != PT_NOTE || ph.p_memsz < sizeof(ElfW(Nhdr))) continue;
+        const uint8_t* note = reinterpret_cast<const uint8_t*>(info->dlpi_addr + ph.p_vaddr);
+        size_t length = static_cast<size_t>(ph.p_memsz), offset = 0;
+        while (offset + sizeof(ElfW(Nhdr)) <= length) {
+            const ElfW(Nhdr)* header = reinterpret_cast<const ElfW(Nhdr)*>(note + offset);
+            offset += sizeof(ElfW(Nhdr));
+            size_t nameBytes = (header->n_namesz + 3U) & ~size_t(3U);
+            size_t descBytes = (header->n_descsz + 3U) & ~size_t(3U);
+            if (offset + nameBytes + descBytes > length) break;
+            const uint8_t* name = note + offset;
+            offset += nameBytes;
+            const uint8_t* desc = note + offset;
+            offset += descBytes;
+            if (header->n_type == NT_GNU_BUILD_ID && header->n_namesz == 4 && header->n_descsz == sizeof(expected) &&
+                memcmp(name, "GNU\0", 4) == 0 && memcmp(desc, expected, sizeof(expected)) == 0) {
+                status->matches = true;
+                return 1;
             }
         }
-    }*/
-    return ret;
+    }
+    return 1;
 }
 
-void* g_pForceInterrupt = NULL;
-DECL_HOOK(int8_t, ProcessOneCommand, void* handle)
-{
-    if(scriptDebugger)
-    {
-        for(int i = SCRIPTS_LOG_COUNT-2; i >= 0; --i)
-        {
-            lastScriptHandle[i + 1] = lastScriptHandle[i];
-            lastScriptPC[i + 1] = lastScriptPC[i];
-            lastScriptOp[i + 1] = lastScriptOp[i];
-        }
-        lastScriptHandle[0] = handle;
-        lastScriptPC[0] = GetPC(handle);
-        lastScriptOp[0] = Read2Bytes_NoSkip(handle);// & 0x7FFF;
+bool VerifyTargetBuild() {
+    BuildIdStatus status;
+    dl_iterate_phdr(CheckLoadedGameBuild, &status);
+    if (!status.found) {
+        logger->Error("CLEO: libGame.so was not visible to the ELF loader; refusing an unverified build");
+        return false;
     }
-    
-    int siz = pausedScripts.size();
-    for (size_t i = 0; i < siz; ++i)
-    {
-        if (pausedScripts[i].ptr == handle)
-        {
-            return 1; // script paused, do not process
-        }
+    if (!status.matches) {
+        logger->Error("CLEO: libGame.so build ID is not the supported GTA SA 2.11.311 build; refusing hooks");
+        return false;
     }
-    
-    int8_t retCode = ProcessOneCommand(handle);
-    if(g_pForceInterrupt && g_pForceInterrupt == handle)
-    {
-        g_pForceInterrupt = NULL;
+    logger->Info("CLEO: verified GTA SA 2.11.311 arm64 build ID");
+    return true;
+}
+
+StartScriptFn g_startScript = nullptr;
+ProcessFn g_originalProcess = nullptr;
+ProcessOneCommandFn g_originalProcessOneCommand = nullptr;
+ShutdownScriptFn g_shutdownScript = nullptr;
+UpdateCompareFlagFn g_updateCompareFlag = nullptr;
+LocalVariableFn g_localVariable = nullptr;
+DrawRectFn g_drawRect = nullptr;
+PrintStringFn g_printString = nullptr;
+SetColourFn g_setColour = nullptr;
+SetColourFn g_setDropColour = nullptr;
+SetScaleFn g_setScale = nullptr;
+SetFontStyleFn g_setFontStyle = nullptr;
+SetEdgeFn g_setEdge = nullptr;
+SetProportionalFn g_setProportional = nullptr;
+SetBackgroundFn g_setBackground = nullptr;
+SetWrapFn g_setWrap = nullptr;
+ScreenFn g_screenWidth = nullptr;
+ScreenFn g_screenHeight = nullptr;
+TouchFn g_originalTouch = nullptr;
+TickFn g_originalTick = nullptr;
+VehicleFn g_getVehicle = nullptr;
+
+uint8_t* g_scriptSpace = nullptr;
+std::vector<ScriptFile> g_scripts;
+std::vector<size_t> g_autostart;
+size_t g_nextAutoStart = 0;
+std::atomic<int> g_pendingStart{-1};
+std::atomic<bool> g_menuOpen{false};
+std::atomic<bool> g_freezeTrains{false};
+std::atomic<int> g_selected{0};
+std::atomic<bool> g_runtimeReady{false};
+
+struct FingerState { int x = 0; int y = 0; int startX = 0; int startY = 0; bool pressed = false; };
+FingerState g_fingers[16];
+int g_pressedRow = -1;
+
+uintptr_t GameSymbol(const char* name) {
+    if (!g_gameHandle || !aml) return 0;
+    return aml->GetSym(g_gameHandle, name);
+}
+
+template <typename T>
+T Resolve(const char* name) {
+    return reinterpret_cast<T>(GameSymbol(name));
+}
+
+bool HookSymbol(const char* name, void* hook, void** original) {
+    uintptr_t address = GameSymbol(name);
+    if (!address) {
+        logger->Print(LogP_Warn, "CLEO: missing game symbol %s", name);
+        return false;
+    }
+    if (!aml->Hook(reinterpret_cast<void*>(address), hook, original)) {
+        logger->Print(LogP_Warn, "CLEO: could not hook %s", name);
+        return false;
+    }
+    logger->Info("CLEO: hooked %s", name);
+    return true;
+}
+
+std::string JoinPath(const std::string& a, const std::string& b) {
+    if (a.empty()) return b;
+    if (a.back() == '/') return a + b;
+    return a + "/" + b;
+}
+
+bool HasExtension(const char* name, const char* ext) {
+    size_t n = strlen(name), e = strlen(ext);
+    return n >= e && strcasecmp(name + n - e, ext) == 0;
+}
+
+void ScanDirectory(const std::string& directory) {
+    DIR* dir = opendir(directory.c_str());
+    if (!dir) return;
+    while (dirent* entry = readdir(dir)) {
+        if (entry->d_name[0] == '.') continue;
+        bool csa = HasExtension(entry->d_name, ".csa");
+        bool csi = HasExtension(entry->d_name, ".csi");
+        if (!csa && !csi) continue;
+        std::string path = JoinPath(directory, entry->d_name);
+        struct stat st{};
+        if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > kMaxScriptBytes) {
+            logger->Print(LogP_Warn, "CLEO: skipped invalid script %s", path.c_str());
+            continue;
+        }
+        std::ifstream file(path, std::ios::binary);
+        if (!file) continue;
+        ScriptFile script;
+        script.name = entry->d_name;
+        script.path = path;
+        script.autoStart = csa;
+        script.size = static_cast<size_t>(st.st_size);
+        script.code.reset(new (std::nothrow) uint8_t[script.size + 16]());
+        if (!script.code) continue;
+        file.read(reinterpret_cast<char*>(script.code.get()), static_cast<std::streamsize>(script.size));
+        if (!file || static_cast<size_t>(file.gcount()) != script.size) {
+            logger->Print(LogP_Warn, "CLEO: failed reading %s", path.c_str());
+            continue;
+        }
+        size_t index = g_scripts.size();
+        g_scripts.emplace_back(std::move(script));
+        if (csa) g_autostart.push_back(index);
+        logger->Info("CLEO: found %s (%u bytes)%s", entry->d_name,
+                     static_cast<unsigned>(st.st_size), csa ? " [auto-start]" : "");
+    }
+    closedir(dir);
+}
+
+void ScanScripts() {
+    g_scripts.clear();
+    g_autostart.clear();
+    g_nextAutoStart = 0;
+    ScanDirectory("/sdcard/cleo/sa");
+    const char* appData = aml->GetAndroidDataPath();
+    if (appData && *appData) {
+        ScanDirectory(JoinPath(appData, "cleo"));
+        ScanDirectory(JoinPath(appData, "cleo/sa"));
+        ScanDirectory(JoinPath(appData, "files/cleo/sa"));
+    }
+    logger->Info("CLEO: %u scripts discovered", static_cast<unsigned>(g_scripts.size()));
+}
+
+bool StartScript(size_t index) {
+    if (index >= g_scripts.size() || !g_startScript) return false;
+    ScriptFile& file = g_scripts[index];
+    if (file.thread) return true;
+    uint8_t* thread = g_startScript(file.code.get());
+    if (!thread) {
+        logger->Print(LogP_Warn, "CLEO: game refused script %s", file.name.c_str());
+        return false;
+    }
+    char shortName[9] = {};
+    std::string base = file.name.substr(0, file.name.find_last_of('.'));
+    for (size_t i = 0; i < std::min<size_t>(8, base.size()); ++i)
+        shortName[i] = static_cast<char>(toupper(static_cast<unsigned char>(base[i])));
+    memset(thread + kNameOffset, 0, 8);
+    memcpy(thread + kNameOffset, shortName, strnlen(shortName, 8));
+    thread[kExternalOffset] = 1;
+    file.thread = thread;
+    logger->Info("CLEO: started %s", file.name.c_str());
+    return true;
+}
+
+struct Argument {
+    uint8_t* next = nullptr;
+    int32_t* variable = nullptr;
+    int32_t value = 0;
+    bool valid = false;
+};
+
+int32_t* VariableAt(RunningScript* script, uint8_t* arg) {
+    uint16_t offset = 0;
+    memcpy(&offset, arg + 1, sizeof(offset));
+    if (arg[0] == 0x02)
+        return g_scriptSpace ? reinterpret_cast<int32_t*>(g_scriptSpace + offset) : nullptr;
+    if (arg[0] == 0x03)
+        return g_localVariable ? g_localVariable(script, offset) : nullptr;
+    return nullptr;
+}
+
+Argument ReadArgument(RunningScript* script, uint8_t* arg, bool output) {
+    Argument result;
+    if (!arg) return result;
+    uint16_t shortValue = 0;
+    switch (arg[0]) {
+        case 0x01: case 0x06:
+            memcpy(&result.value, arg + 1, 4);
+            result.next = arg + 5;
+            result.valid = true;
+            break;
+        case 0x02: case 0x03:
+            result.variable = VariableAt(script, arg);
+            result.next = arg + 3;
+            if (result.variable) {
+                result.value = *result.variable;
+                result.valid = true;
+            }
+            break;
+        case 0x04:
+            result.value = static_cast<int8_t>(arg[1]);
+            result.next = arg + 2;
+            result.valid = true;
+            break;
+        case 0x05:
+            memcpy(&shortValue, arg + 1, 2);
+            result.value = static_cast<int16_t>(shortValue);
+            result.next = arg + 3;
+            result.valid = true;
+            break;
+        default:
+            (void)output;
+            return result;
+    }
+    return result;
+}
+
+bool HandleArithmetic(RunningScript* script, uint16_t opcode) {
+    uint8_t* ip = script->currentIP;
+    if (!ip) return false;
+    Argument out = ReadArgument(script, ip + 2, true);
+    if (!out.valid || !out.variable) return false;
+    Argument lhs = ReadArgument(script, out.next, false);
+    if (!lhs.valid) return false;
+    Argument rhs = ReadArgument(script, lhs.next, false);
+    if (!rhs.valid) return false;
+    uint32_t a = static_cast<uint32_t>(lhs.value);
+    uint32_t b = static_cast<uint32_t>(rhs.value);
+    int32_t value = 0;
+    switch (opcode) {
+        case 0x0A8E: value = static_cast<int32_t>(a + b); break;
+        case 0x0A8F: value = static_cast<int32_t>(a - b); break;
+        case 0x0A90: value = static_cast<int32_t>(a * b); break;
+        case 0x0A91:
+            if (rhs.value == 0) {
+                *out.variable = 0;
+                script->currentIP = rhs.next;
+                return true;
+            }
+            value = lhs.value / rhs.value;
+            break;
+        default: return false;
+    }
+    *out.variable = value;
+    script->currentIP = rhs.next;
+    return true;
+}
+
+int8_t HookProcessOneCommand(RunningScript* script) {
+    if (!script || !script->currentIP) return g_originalProcessOneCommand ? g_originalProcessOneCommand(script) : 0;
+    uint16_t opcode = 0;
+    memcpy(&opcode, script->currentIP, sizeof(opcode));
+    if (opcode >= 0x0A8E && opcode <= 0x0A91) {
+        if (HandleArithmetic(script, opcode)) return 1;
+        logger->Print(LogP_Warn, "CLEO: malformed arithmetic opcode %04X in %.8s", opcode, script->name);
+        if (g_shutdownScript) g_shutdownScript(script);
+        return 0;
+    }
+    if (opcode == 0x0A93) {  // terminate_this_custom_script
+        script->currentIP += 2;
+        if (g_shutdownScript) g_shutdownScript(script);
+        return 0;
+    }
+    if (opcode == 0x0AFF) {  // set_compare_flag
+        Argument value = ReadArgument(script, script->currentIP + 2, false);
+        if (!value.valid) {
+            logger->Print(LogP_Warn, "CLEO: malformed 0AFF in %.8s", script->name);
+            if (g_shutdownScript) g_shutdownScript(script);
+            return 0;
+        }
+        if (g_updateCompareFlag) g_updateCompareFlag(script, value.value != 0);
+        else script->condResult = value.value != 0;
+        script->currentIP = value.next;
         return 1;
     }
-    return retCode;
-}
-
-void* g_pLastScriptHandleStarted = NULL;
-DECL_HOOK(void*, CLEO_StartSingleCustomScript, uint8_t* pc)
-{
-    g_pLastScriptHandleStarted = CLEO_StartSingleCustomScript(pc);
-    
-    AssignAddonInfo(g_pLastScriptHandleStarted);
-    GetAddonInfo(g_pLastScriptHandleStarted).isCustom = true;
-
-    return g_pLastScriptHandleStarted;
-}
-
-static bool bDontCallDefaultThisFrame = false;
-extern void DrawSingleRect(void* handle, CustomScriptRect& rt);
-DECL_HOOKv(DrawScriptStuff, uint8_t bBeforeFade)
-{
-    if(!bDontCallDefaultThisFrame)
-    {
-        DrawScriptStuff(bBeforeFade);
+    // These are CLEO-reserved ranges, not GTA's native SCM table. Stop unsupported commands cleanly rather than
+    // letting the game's dispatcher interpret an unknown CLEO opcode as an out-of-range function-table access.
+    if ((opcode >= 0x0A8E && opcode <= 0x0AFF) || (opcode >= 0x0DD0 && opcode <= 0x0DDF)) {
+        logger->Print(LogP_Warn, "CLEO: opcode %04X is not implemented yet; stopping script %.8s", opcode, script->name);
+        if (g_shutdownScript) g_shutdownScript(script);
+        return 0;
     }
-    bDontCallDefaultThisFrame = false;
+    return g_originalProcessOneCommand ? g_originalProcessOneCommand(script) : 0;
+}
 
-    const int size = GetScriptsStorageSize();
-    for(int i = 0; i < size; ++i)
-    {
-        int storageItem = *(int*)(*pScriptsStorage + i * 4);
-        void *foundHandle = *(void**)(storageItem + 28);
-        if(foundHandle && GetActiveFlag(foundHandle))
-        {
-            auto& ai = GetAddonInfo(foundHandle);
-            for(int i = ai.scriptRectsThisFrame - 1; i >= 0; --i)
-            {
-                CustomScriptRect& rt = ai.scriptRects[i];
-                if(rt.beforeFade == bBeforeFade) DrawSingleRect(foundHandle, rt);
+void HookProcess(RunningScript* script) {
+    if (g_originalProcess) g_originalProcess(script);
+}
+
+void Text(float x, float y, const char* value, float scale, const Colour& colour) {
+    if (!g_printString || !g_setColour || !g_setScale || !g_setFontStyle || !g_setProportional || !g_setEdge) return;
+    int16_t text[160]{};
+    size_t i = 0;
+    for (; value[i] && i < 158; ++i) text[i] = static_cast<uint8_t>(value[i]);
+    text[i] = 0;
+    Colour shadow{0, 0, 0, colour.a};
+    g_setFontStyle(1);
+    g_setProportional(1);
+    g_setEdge(1);
+    g_setScale(scale);
+    if (g_setBackground) g_setBackground(0, 0);
+    if (g_setWrap) g_setWrap(g_screenWidth ? static_cast<float>(g_screenWidth()) : 1920.0f);
+    if (g_setDropColour) g_setDropColour(&shadow);
+    g_setColour(&colour);
+    g_printString(x, y, text);
+}
+
+void Box(float left, float top, float right, float bottom, const Colour& colour) {
+    if (!g_drawRect) return;
+    Rect rect{left, top, right, bottom};
+    g_drawRect(&rect, &colour);
+}
+
+float Width() { return g_screenWidth ? static_cast<float>(g_screenWidth()) : 1920.0f; }
+float Height() { return g_screenHeight ? static_cast<float>(g_screenHeight()) : 1080.0f; }
+
+void DrawMenu() {
+    if (!g_menuOpen.load() || !g_runtimeReady.load()) return;
+    float w = Width(), h = Height();
+    float unit = h / 1080.0f;
+    float left = w * 0.18f, right = w * 0.82f;
+    float top = h * 0.18f, rowH = 64.0f * unit;
+    Colour bg{12, 16, 24, 235}, head{28, 78, 112, 245}, white{245, 248, 252, 255};
+    Colour selected{48, 116, 160, 245}, muted{175, 190, 205, 255};
+    Box(left, top, right, top + rowH * (std::min<int>(kMenuRows, static_cast<int>(g_scripts.size())) + 2), bg);
+    Box(left, top, right, top + rowH, head);
+    Text(left + 22 * unit, top + 12 * unit, "CLEO 64 - GTA SAN ANDREAS", 0.032f * h / 27.0f, white);
+    int count = static_cast<int>(std::min<size_t>(kMenuRows, g_scripts.size()));
+    int selectedIndex = g_selected.load();
+    int first = std::max(0, std::min(selectedIndex - kMenuRows / 2,
+                                     std::max(0, static_cast<int>(g_scripts.size()) - kMenuRows)));
+    for (int row = 0; row < count; ++row) {
+        int index = first + row;
+        float y = top + rowH * (row + 1);
+        if (index == selectedIndex) Box(left + 4 * unit, y, right - 4 * unit, y + rowH, selected);
+        const ScriptFile& script = g_scripts[static_cast<size_t>(index)];
+        char label[192];
+        snprintf(label, sizeof(label), "%s%s", script.name.c_str(), script.thread ? "  [RUNNING]" : "");
+        Text(left + 22 * unit, y + 12 * unit, label, 0.029f * h / 27.0f, script.thread ? muted : white);
+    }
+    float footer = top + rowH * (count + 1);
+    Box(left, footer, right, footer + rowH, head);
+    char train[96];
+    snprintf(train, sizeof(train), "FREEZE TRAINS: %s", g_freezeTrains.load() ? "ON" : "OFF");
+    Text(left + 22 * unit, footer + 12 * unit, train, 0.029f * h / 27.0f,
+         g_freezeTrains.load() ? Colour{130, 240, 160, 255} : white);
+    Text(right - 170 * unit, footer + 12 * unit, "SWIPE UP TO CLOSE", 0.022f * h / 27.0f, muted);
+}
+
+void (*g_originalAfterFade)() = nullptr;
+void HookAfterFadeImpl() {
+    if (g_originalAfterFade) g_originalAfterFade();
+    DrawMenu();
+}
+
+void ApplyTrainFreeze() {
+    if (!g_freezeTrains.load() || !g_getVehicle) return;
+    uintptr_t poolSymbol = GameSymbol("_ZN6CPools15ms_pVehiclePoolE");
+    if (!poolSymbol) return;
+    uint8_t* pool = *reinterpret_cast<uint8_t**>(poolSymbol);
+    if (!pool) return;
+    int8_t* bytes = *reinterpret_cast<int8_t**>(pool + 0x08);
+    int size = *reinterpret_cast<int32_t*>(pool + 0x10);
+    if (!bytes || size <= 0 || size > 10000) return;
+    for (int i = 0; i < size; ++i) {
+        if (bytes[i] < 0) continue;
+        int handle = (i << 8) | static_cast<uint8_t>(bytes[i]);
+        void* vehicle = g_getVehicle(handle);
+        if (!vehicle) continue;
+        if (*reinterpret_cast<uint8_t*>(static_cast<uint8_t*>(vehicle) + kTrainClassOffset) != 6) continue;
+        *reinterpret_cast<float*>(static_cast<uint8_t*>(vehicle) + kTrainSpeedOffset) = 0.0f;
+    }
+}
+
+void HookTick(float dt) {
+    if (g_originalTick) g_originalTick(dt);
+    if (!g_runtimeReady.load()) return;
+    if (g_nextAutoStart < g_autostart.size()) {
+        StartScript(g_autostart[g_nextAutoStart++]);
+    }
+    int pending = g_pendingStart.exchange(-1);
+    if (pending >= 0) StartScript(static_cast<size_t>(pending));
+    ApplyTrainFreeze();
+}
+
+void HookTouch(int type, int id, int x, int y) {
+    if (id >= 0 && id < 16) {
+        FingerState& finger = g_fingers[id];
+        if (type == 2) {
+            if (!finger.pressed) {
+                finger.startX = x;
+                finger.startY = y;
+                finger.pressed = true;
+                g_pressedRow = -1;
             }
+            finger.x = x;
+            finger.y = y;
+            float h = Height(), w = Width();
+            if (!g_menuOpen.load() && finger.startY < h * 0.15f && y - finger.startY > h * 0.12f &&
+                abs(x - finger.startX) < w * 0.20f) {
+                g_menuOpen.store(true);
+                g_selected.store(0);
+            }
+            if (g_menuOpen.load()) {
+                float top = h * 0.18f, rowH = 64.0f * h / 1080.0f;
+                int row = static_cast<int>((y - (top + rowH)) / rowH);
+                int visible = static_cast<int>(std::min<size_t>(kMenuRows, g_scripts.size()));
+                if (x > w * 0.18f && x < w * 0.82f && row >= 0 && row < visible) {
+                    int selected = std::max(0, std::min(static_cast<int>(g_scripts.size()) - 1, row));
+                    g_selected.store(selected);
+                    g_pressedRow = selected;
+                }
+            }
+        } else if (type == 1) {
+            if (finger.pressed && g_menuOpen.load()) {
+                float h = Height(), w = Width();
+                float top = h * 0.18f, rowH = 64.0f * h / 1080.0f;
+                float footer = top + rowH * (std::min<int>(kMenuRows, static_cast<int>(g_scripts.size())) + 1);
+                if (x > w * 0.18f && x < w * 0.82f && y >= footer && y <= footer + rowH) {
+                    g_freezeTrains.store(!g_freezeTrains.load());
+                } else if (g_pressedRow >= 0 && g_pressedRow < static_cast<int>(g_scripts.size())) {
+                    g_pendingStart.store(g_pressedRow);
+                } else if (finger.startY - y > h * 0.10f) {
+                    g_menuOpen.store(false);
+                }
+            }
+            finger.pressed = false;
+            g_pressedRow = -1;
         }
     }
-}
-DECL_HOOKv(GTAVC_DrawBeforeFade)
-{
-    GTAVC_DrawBeforeFade();
-    
-    bDontCallDefaultThisFrame = true;
-    HookOf_DrawScriptStuff(true);
-}
-DECL_HOOKv(GTAVC_DrawAfterFade, void* a, void* b)
-{
-    GTAVC_DrawAfterFade(a, b);
-    
-    bDontCallDefaultThisFrame = true;
-    HookOf_DrawScriptStuff(false);
+    if (g_originalTouch) g_originalTouch(type, id, x, y);
 }
 
-DECL_HOOKi(ProcessScript, void* handle)
-{
-    GetAddonInfo(handle).OnScriptProcess();
-    return ProcessScript(handle);
+bool ResolveRuntime() {
+    g_startScript = Resolve<StartScriptFn>("_ZN11CTheScripts14StartNewScriptEPh");
+    g_localVariable = Resolve<LocalVariableFn>("_ZN14CRunningScript25GetPointerToLocalVariableEj");
+    g_shutdownScript = Resolve<ShutdownScriptFn>("_ZN14CRunningScript18ShutdownThisScriptEv");
+    g_updateCompareFlag = Resolve<UpdateCompareFlagFn>("_ZN14CRunningScript17UpdateCompareFlagEh");
+    g_scriptSpace = reinterpret_cast<uint8_t*>(GameSymbol("_ZN11CTheScripts11ScriptSpaceE"));
+    g_getVehicle = Resolve<VehicleFn>("_ZN6CPools10GetVehicleEi");
+    g_drawRect = Resolve<DrawRectFn>("_ZN9CSprite2d8DrawRectERK5CRectRK5CRGBA");
+    g_printString = Resolve<PrintStringFn>("_ZN5CFont11PrintStringEffPs");
+    g_setColour = Resolve<SetColourFn>("_ZN5CFont8SetColorE5CRGBA");
+    g_setDropColour = Resolve<SetColourFn>("_ZN5CFont12SetDropColorE5CRGBA");
+    g_setScale = Resolve<SetScaleFn>("_ZN5CFont8SetScaleEf");
+    g_setFontStyle = Resolve<SetFontStyleFn>("_ZN5CFont12SetFontStyleEh");
+    g_setEdge = Resolve<SetEdgeFn>("_ZN5CFont7SetEdgeEa");
+    g_setProportional = Resolve<SetProportionalFn>("_ZN5CFont15SetProportionalEh");
+    g_setBackground = Resolve<SetBackgroundFn>("_ZN5CFont13SetBackgroundEhh");
+    g_setWrap = Resolve<SetWrapFn>("_ZN5CFont8SetWrapxEf");
+    g_screenWidth = Resolve<ScreenFn>("_Z17OS_ScreenGetWidthv");
+    g_screenHeight = Resolve<ScreenFn>("_Z18OS_ScreenGetHeightv");
+    bool ok = g_startScript && g_localVariable && g_scriptSpace;
+    logger->Info("CLEO: runtime symbols start=%d locals=%d scriptspace=%d shutdown=%d compare=%d",
+                 !!g_startScript, !!g_localVariable, !!g_scriptSpace, !!g_shutdownScript, !!g_updateCompareFlag);
+    return ok;
 }
 
-void SAUtilsStarted()
-{
-    snprintf(szCLEOVer, sizeof(szCLEOVer), "CLEOMod v%s", modinfo->VersionString());
-    sautils->AddButton(SetType_Mods, szCLEOVer, NoneFunctionLogic);
-    sautils->AddClickableItem(SetType_Game, "CLEO Location", pCfgCLEOLocation->GetInt(), 0, sizeofA(pLocations)-1, pLocations, OnLocationChanged, NULL);
-    sautils->AddClickableItem(SetType_Game, "CLEO Red Arrow", pCfgCLEORedArrow->GetInt(), 0, sizeofA(pYesNo)-1, pYesNo, OnRedArrowChanged, NULL);
-}
+}  // namespace
 
-ON_MOD_PRELOAD()
-{
-    logger->SetTag("CLEO Mod");
-    pCfgCLEOLocation = cfg->Bind("CLEO_Location", 1);
-    pCfgCLEORedArrow = cfg->Bind("CLEO_RedArrow", true);
-    pCfgCLEOMenuColor = cfg->Bind("CLEO_MenuColor", "55 127 175 150");
-    pCfgCLEOMenuArrowColor = cfg->Bind("CLEO_MenuArrowColor", "55 127 175 100");
-    pCfgCLEOMenuArrowPressedAlpha = cfg->Bind("CLEO_MenuArrowPressedAlpha", "180");
-    scriptDebugger = cfg->GetBool("ScriptDebugger", scriptDebugger);
-    
-    pCLEO = dlopen("libcleo.so", RTLD_LAZY);
-    if(!pCLEO)
-    {
-        char szLoadFrom[256];
-        snprintf(szLoadFrom, sizeof(szLoadFrom), "%s/libcleo.mod.so", aml->GetDataPath());
+ON_MOD_LOAD() {
+    logger->SetTag("CLEO64");
+    const char* package = aml->GetCurrentGame();
+    logger->Info("CLEO 64-bit runtime loading for %s", package ? package : "unknown game");
 
-        std::ofstream fs(szLoadFrom, std::ios::out | std::ios::binary);
-        fs.write((const char*)cleoData, sizeof(cleoData));
-        fs.flush();
-        fs.close();
-        pCLEO = dlopen(szLoadFrom, RTLD_NOW);
-    }
- 
-    if(!pCLEO)
-    {
-      OOPSIE:
-        logger->Error("Failed to load CLEO library!");
+    g_gameHandle = aml->GetLibHandle("libGame.so");
+    if (!g_gameHandle) g_gameHandle = aml->GetLibHandle("libGTASA.so");
+    if (!g_gameHandle) {
+        logger->Error("CLEO: GTA SA game library was not found; refusing to install hooks");
         return;
     }
-    
-    auto libEntry = (void(*)())dlsym(pCLEO, "JNI_OnLoad");
-    if(!libEntry) goto OOPSIE; // How?
+    if (!VerifyTargetBuild()) return;
 
-    dladdr((void*)libEntry, &pDLInfo);
-    nCLEOAddr = (uintptr_t)pDLInfo.dli_fbase;
-    cleo = (cleo_ifs_t*)(nCLEOAddr + 0x219AA8); // VTable = 0xC382
-    nGameIdent = (eGameIdent*)(nCLEOAddr + 0x19298);
-    if(pCfgCLEOLocation->GetInt() == 1)
-    {
-        char tmp[256];
-        snprintf(tmp, sizeof(tmp), "%s", aml->GetAndroidDataPath());
-        __pathback(tmp);
-        setenv("EXTERNAL_STORAGE", tmp, 1);
-        
-      SET_LOAD_DIRECTLY:
-        aml->Write8(nCLEOAddr + 0x146A9 + 3, 0x00);
-        aml->Write(nCLEOAddr + 0x14C2C + 7, ".log", 5);
-    }
-    else if(pCfgCLEOLocation->GetInt() == 2)
-    {
-        char tmp[256];
-        snprintf(tmp, sizeof(tmp), "%s", aml->GetAndroidDataPath());
-        __pathback(tmp);
-        setenv("EXTERNAL_STORAGE", tmp, 1);
-        snprintf(tmp, sizeof(tmp), "%s/cleo", tmp);
-        mkdir(tmp, 0777);
-        
-        aml->Write8(nCLEOAddr + 0x146A9 + 8, 0x00);
-    }
-    else if(pCfgCLEOLocation->GetInt() == 3)
-    {
-        char tmp[256];
-        snprintf(tmp, sizeof(tmp), "%s/CLEO", aml->GetAndroidDataPath());
-        setenv("EXTERNAL_STORAGE", tmp, 1);
-        mkdir(tmp, 0777);
-        
-        goto SET_LOAD_DIRECTLY;
+    if (!ResolveRuntime()) {
+        logger->Error("CLEO: required script VM symbols are missing; refusing to load scripts");
+        return;
     }
 
-    if(!pCfgCLEORedArrow->GetBool())
-    {
-        aml->PlaceNOP(nCLEOAddr + 0xBD82, 2);
+    if (!HookSymbol("_ZN14CRunningScript17ProcessOneCommandEv", (void*)HookProcessOneCommand,
+                    (void**)&g_originalProcessOneCommand)) {
+        logger->Error("CLEO: cannot hook ProcessOneCommand");
+        return;
     }
-        
-    // XMDS Part 1
-    // Fixed OPCODE 0DD2
-    aml->Redirect(nCLEOAddr + 0x4EB8 + 0x1, (uintptr_t)Opcode0DD2_inject);
-        
-    // CLEO Menu Color
-    SET_TO(pCLEOMenuColor, nCLEOAddr + 0x1525C);
-    aml->Unprot((uintptr_t)pCLEOMenuColor, sizeof(rgba_t));
-    *pCLEOMenuColor = pCfgCLEOMenuColor->ParseColor();
-    
-    SET_TO(pCLEOMenuArrowColor, nCLEOAddr + 0x15250);
-    aml->Unprot((uintptr_t)pCLEOMenuArrowColor, sizeof(rgba_t));
-    *pCLEOMenuArrowColor = pCfgCLEOMenuColor->ParseColor();
+    HookSymbol("_ZN14CRunningScript7ProcessEv", (void*)HookProcess, (void**)&g_originalProcess);
+    HookSymbol("_Z18OS_ApplicationTickf", (void*)HookTick, (void**)&g_originalTick);
+    HookSymbol("_ZN4CHud13DrawAfterFadeEv", (void*)HookAfterFadeImpl, (void**)&g_originalAfterFade);
+    HookSymbol("_Z14AND_TouchEventiiii", (void*)HookTouch, (void**)&g_originalTouch);
 
-    SET_TO(pCLEOArrowLastAlpha, nCLEOAddr + 0x2194FC);
-    aml->Unprot((uintptr_t)pCLEOArrowLastAlpha, sizeof(uint8_t));
-    *pCLEOArrowLastAlpha = pCfgCLEOMenuArrowPressedAlpha->GetInt();
-
-    SET_TO(pScriptsStorage, nCLEOAddr + 0x192E0);
-    SET_TO(pScriptsStorageEnd, nCLEOAddr + 0x192E4);
-    SET_TO(CLEOOpcodesStorage, nCLEOAddr + 0x219B20);
-    SET_TO(LookupForOpcodeFunc, nCLEOAddr + 0xCE88 + 0x1);
-    HOOK(CLEO_ExecuteCustomOpcode, nCLEOAddr + 0xD2F8 + 0x1);
-    HOOK(CLEO_StartScripts, nCLEOAddr + 0x5CD8 + 0x1);
-    HOOK(CLEO_OnOpcodeCall, nCLEOAddr + 0x75B4 + 0x1);
-    
-    // Start CLEO
-    libEntry();
-    RegisterInterface("CLEO", cleo);
-    logger->Info("CLEO Initialized!");
-
-    // CleoAddon interface == 1
-    cleo_addon_ifs.GetInterfaceVersion =    GetAddonIncludeInterfaceVersion;
-    cleo_addon_ifs.ReadString =             CLEO_ReadStringEx;
-    cleo_addon_ifs.WriteString =            CLEO_WriteStringEx;
-    cleo_addon_ifs.GetStringMaxSize =       CLEO_GetStringPtrMaxSize;
-    cleo_addon_ifs.GetStringPointer =       CLEO_GetStringPtr;
-    cleo_addon_ifs.FormatString =           CLEO_FormatString;
-    cleo_addon_ifs.AsciiToGXTChar =         AsciiToGXTChar;
-    cleo_addon_ifs.GXTCharToAscii =         GXTCharToAscii;
-    cleo_addon_ifs.ValueForGame =           ValueForGame;
-    cleo_addon_ifs.ThreadJump =             ThreadJump;
-    cleo_addon_ifs.SkipUnusedParameters =   SkipUnusedParameters;
-    cleo_addon_ifs.GetScriptPC =            GetRealPC;
-    cleo_addon_ifs.PushStack =              PushStack;
-    cleo_addon_ifs.PopStack =               PopStack;
-    cleo_addon_ifs.GetCond =                GetCond;
-    cleo_addon_ifs.GetNotFlag =             GetNotFlag;
-    cleo_addon_ifs.GetLogicalOp =           GetLogicalOp;
-    cleo_addon_ifs.Interrupt =              [](void *handle)
-    {
-        g_pForceInterrupt = handle;
-    };
-    cleo_addon_ifs.Skip1Byte =              Skip1Byte;
-    cleo_addon_ifs.Skip2Bytes =             Skip2Bytes;
-    cleo_addon_ifs.Skip4Bytes =             Skip4Bytes;
-    cleo_addon_ifs.SkipBytes =              SkipBytes;
-    cleo_addon_ifs.Read1Byte =              Read1Byte;
-    cleo_addon_ifs.Read2Bytes =             Read2Bytes;
-    cleo_addon_ifs.Read4Bytes =             Read4Bytes;
-    cleo_addon_ifs.Read1Byte_NoSkip =       Read1Byte_NoSkip;
-    cleo_addon_ifs.Read2Bytes_NoSkip =      Read2Bytes_NoSkip;
-    cleo_addon_ifs.Read4Bytes_NoSkip =      Read4Bytes_NoSkip;
-    cleo_addon_ifs.GetLocalVars =           GetLocalVars;
-    cleo_addon_ifs.GetPC =                  GetPC;
-    cleo_addon_ifs.SkipOpcodeParameters =   SkipOpcodeParameters;
-    cleo_addon_ifs.GetVarArgCount =         GetVarArgCount;
-    cleo_addon_ifs.GetAddonInfo =           GetAddonInfo;
-    cleo_addon_ifs.UpdateCompareFlag =      [](void* handle, uint8_t flag)
-    {
-        UpdateCompareFlag(handle, flag);
-    };
-    cleo_addon_ifs.IsOpcodeAlreadyExists =  [](uint16_t opcode) -> bool
-    {
-        uint16_t clamped_opcode = (opcode & 0x7FFF);
-        void** fn = LookupForOpcodeFunc(CLEOOpcodesStorage, clamped_opcode);
-        return (fn != NULL && *fn != NULL);
-    };
-    cleo_addon_ifs.IsValidScriptHandle =    IsValidScriptHandle;
-    cleo_addon_ifs.ResolvePath =            ResolvePath;
-    cleo_addon_ifs.AddGXTLabel =            AddGXTLabel;
-
-    // CleoAddon interface == 2
-    cleo_addon_ifs.GetActiveFlag =          GetActiveFlag;
-    cleo_addon_ifs.IsInActiveScripts =      IsInActiveScripts;
-    cleo_addon_ifs.IsInPausedScripts =      IsInPausedScripts;
-    cleo_addon_ifs.IsInCLEOScripts =        IsInCLEOScripts;
-    cleo_addon_ifs.IsParamString =          IsParamString;
-    cleo_addon_ifs.GetScriptFilename =      CLEO_GetScriptFilename;
-    cleo_addon_ifs.GetVarTypeName =         [](int varType) -> const char*
-    {
-        return GetVarTypeName((eScriptParameterType)varType);
-    };
-    cleo_addon_ifs.GetStringPtr =           CLEO_GetStringPtr;
-    cleo_addon_ifs.GetStringPtrMaxSize =    CLEO_GetStringPtrMaxSize;
-    cleo_addon_ifs.IsMissionScript =        IsMissionScript;
-    cleo_addon_ifs.ReadStdString =          CLEO_ReadStdString;
-    cleo_addon_ifs.GetLastCustomScriptCreated = []() -> void*
-    {
-        return g_pLastScriptHandleStarted;
-    };
-    cleo_addon_ifs.GetWakeTime =            GetWakeTime;
-    cleo_addon_ifs.GetScriptTextureByID =   GetCLEOSpriteTexture;
-    cleo_addon_ifs.SetScriptTextureByID =   SetCLEOSpriteTexture;
-    cleo_addon_ifs.IsScriptCustom =         IsScriptCustom;
-    cleo_addon_ifs.CallDefaultOpcode =      CallDefaultOpcode;
-
-    // CleoAddon interface == 3
-    cleo_addon_ifs.SetPrivateVar =          SetPrivateVar;
-    cleo_addon_ifs.GetPrivateVar =          GetPrivateVar;
-    cleo_addon_ifs.GetLabelAddr =           GetLabelAddr;
-    cleo_addon_ifs.ExportAddressToSCM =     [](const char* exportName, void* address)
-    {
-        g_listExports.insert(std::pair<std::string, uintptr_t>(exportName, (uintptr_t)address));
-    };
-    cleo_addon_ifs.ImportAddressFromSCM =   [](const char* exportName) -> void*
-    {
-        uintptr_t ret = 0;
-        auto it = g_listExports.find(exportName);
-        if(it != g_listExports.end()) ret = it->second;
-        return (void*)ret;
-    };
-    cleo_addon_ifs.GetCLEOScriptsCount =    GetScriptsStorageSize;
-    cleo_addon_ifs.GetCLEOScript =          GetScriptHandleFromStorage;
-    cleo_addon_ifs.GetScriptID =            [](void* handle) -> uint16_t
-    {
-        return GetAddonInfoId(handle);
-    };
-
-    // Finalize
-    RegisterInterface("CLEOAddon", &cleo_addon_ifs);
-    logger->Info("CLEO Addon Initialized!");
+    ScanScripts();
+    g_runtimeReady.store(true);
+    logger->Info("CLEO: ready; swipe down from the top edge to open the script menu");
 }
-
-ON_MOD_LOAD()
-{
-    sautils = (ISAUtils*)GetInterface("SAUtils");
-    if(sautils) SAUtilsStarted();
-}
-
-static char sCleoDir[512] { 0 };
-const char* GetCLEODir()
-{
-    if(!sCleoDir[0])
-    {
-        char pad[24];
-        char* (*CLEO_GetDir)(char*);
-        SET_TO(CLEO_GetDir, nCLEOAddr + 0x607C + 0x1);
-        CLEO_GetDir(&pad[0]);
-        strcpy(sCleoDir, *(char**)(pad + 20));
-    }
-    return sCleoDir;
-}
-
-CLEO_Fn(AML_HAS_MOD_LOADED)
-{
-    char modname[92];
-    CLEO_ReadStringEx(handle, modname, sizeof(modname));
-
-    bool hasMod = aml->HasMod(modname);
-    cleo->GetPointerToScriptVar(handle)->i = hasMod;
-    UpdateCompareFlag(handle, hasMod);
-}
-CLEO_Fn(AML_HAS_MODVER_LOADED)
-{
-    char modname[92], modver[24];
-    CLEO_ReadStringEx(handle, modname, sizeof(modname));
-    CLEO_ReadStringEx(handle, modver, sizeof(modver));
-
-    bool hasMod = aml->HasModOfVersion(modname, modver);
-    cleo->GetPointerToScriptVar(handle)->i = hasMod;
-    UpdateCompareFlag(handle, hasMod);
-}
-CLEO_Fn(AML_REDIRECT_CODE)
-{
-    uintptr_t code1 = cleo->ReadParam(handle)->u;
-    if(cleo->ReadParam(handle)->i != 0) code1 += nGameAddr;
-    uintptr_t code2 = cleo->ReadParam(handle)->u;
-    if(cleo->ReadParam(handle)->i != 0) code2 += nGameAddr;
-
-    aml->Redirect(code1, code2);
-}
-CLEO_Fn(AML_JUMP_CODE)
-{
-    uintptr_t code1 = cleo->ReadParam(handle)->u;
-    if(cleo->ReadParam(handle)->i != 0) code1 += nGameAddr;
-    uintptr_t code2 = cleo->ReadParam(handle)->u;
-    if(cleo->ReadParam(handle)->i != 0) code2 += nGameAddr;
-
-    aml->PlaceB(code1, code2);
-}
-CLEO_Fn(AML_GET_BRANCH_DEST)
-{
-    uintptr_t code = cleo->ReadParam(handle)->u;
-    if(cleo->ReadParam(handle)->i != 0) code += nGameAddr;
-    
-    cleo->GetPointerToScriptVar(handle)->i = aml->GetBranchDest(code);
-}
-CLEO_Fn(AML_MLS_SAVE)
-{
-    aml->MLSSaveFile();
-}
-CLEO_Fn(AML_MLS_HAS_VALUE)
-{
-    char key[16];
-    CLEO_ReadStringEx(handle, key, sizeof(key));
-    UpdateCompareFlag(handle, aml->MLSHasValue(key));
-}
-CLEO_Fn(AML_MLS_DELETE_VALUE)
-{
-    char key[16];
-    CLEO_ReadStringEx(handle, key, sizeof(key));
-    aml->MLSDeleteValue(key);
-}
-CLEO_Fn(AML_MLS_SET_INT)
-{
-    char key[16];
-    CLEO_ReadStringEx(handle, key, sizeof(key));
-    aml->MLSSetInt(key, cleo->ReadParam(handle)->i);
-}
-CLEO_Fn(AML_MLS_SET_FLOAT)
-{
-    char key[16];
-    CLEO_ReadStringEx(handle, key, sizeof(key));
-    aml->MLSSetFloat(key, cleo->ReadParam(handle)->f);
-}
-CLEO_Fn(AML_MLS_SET_STRING)
-{
-    char key[16];
-    CLEO_ReadStringEx(handle, key, sizeof(key));
-    char value[128];
-    CLEO_ReadStringEx(handle, value, sizeof(value));
-    aml->MLSSetStr(key, value);
-}
-CLEO_Fn(AML_MLS_GET_INT)
-{
-    char key[16];
-    CLEO_ReadStringEx(handle, key, sizeof(key));
-    int value = cleo->ReadParam(handle)->i;
-    aml->MLSGetInt(key, &value);
-    cleo->GetPointerToScriptVar(handle)->i = value;
-}
-CLEO_Fn(AML_MLS_GET_FLOAT)
-{
-    char key[16];
-    CLEO_ReadStringEx(handle, key, sizeof(key));
-    float value = cleo->ReadParam(handle)->f;
-    aml->MLSGetFloat(key, &value);
-    cleo->GetPointerToScriptVar(handle)->f = value;
-}
-CLEO_Fn(AML_MLS_GET_STRING)
-{
-    char key[16];
-    CLEO_ReadStringEx(handle, key, sizeof(key));
-    char value[16];
-    CLEO_ReadStringEx(handle, value, sizeof(value));
-    aml->MLSGetStr(key, value, sizeof(value));
-    CLEO_WriteStringEx(handle, value);
-}
-CLEO_Fn(AML_DO_OPCODE_EXIST)
-{
-    uint16_t op = ((uint16_t)cleo->ReadParam(handle)->i) & 0x7FFF;
-    void** fn = LookupForOpcodeFunc(CLEOOpcodesStorage, op);
-    UpdateCompareFlag(handle, fn != NULL && *fn != NULL);
-}
-CLEO_Fn(AML_PUSH_STRING_TO_VAR)
-{
-    char buf[MAX_STR_LEN];
-    CLEO_ReadStringEx(handle, buf, sizeof(buf));
-    CLEO_WriteStringEx(handle, buf);
-}
-CLEO_Fn(AML_WRITE_FLOAT)
-{
-    float val = cleo->ReadParam(handle)->f;
-    uintptr_t addr = cleo->ReadParam(handle)->u;
-    if(cleo->ReadParam(handle)->i != 0) addr += nGameAddr;
-    aml->WriteFloat(addr, val);
-}
-CLEO_Fn(AML_VIBRATE)
-{
-    int ms = cleo->ReadParam(handle)->i;
-    aml->DoVibro(ms);
-}
-CLEO_Fn(AML_VIBRATE_STOP)
-{
-    aml->CancelVibro();
-}
-CLEO_Fn(AML_SHOW_TOAST)
-{
-    bool longerDur = cleo->ReadParam(handle)->i;
-    char buf[MAX_STR_LEN];
-    CLEO_ReadStringEx(handle, buf, sizeof(buf));
-    aml->ShowToast(longerDur, "%s", buf);
-}
-CLEO_Fn(AML_BATTERY_LEVEL)
-{
-    cleo->GetPointerToScriptVar(handle)->f = aml->GetBatteryLevel();
-}
-CLEO_Fn(AML_ANDROID_SDK_INT)
-{
-    cleo->GetPointerToScriptVar(handle)->i = aml->GetAndroidVersion();
-}
-CLEO_Fn(AML_WRITE_HEX)
-{
-    uintptr_t addr = cleo->ReadParam(handle)->u;
-    if(cleo->ReadParam(handle)->i) // add_ib
-    {
-        addr += nGameAddr;
-    }
-
-    int labelOffset = cleo->ReadParam(handle)->i;
-    int size = cleo->ReadParam(handle)->i;
-    uintptr_t hexAddr = GetLabelAddr(handle, labelOffset);
-
-    if(size > 0 && hexAddr)
-    {
-        aml->Write(addr, hexAddr, size);
-    }
-}
-CLEO_Fn(AML_READ_HEX)
-{
-    uintptr_t addr = cleo->ReadParam(handle)->u;
-    if(cleo->ReadParam(handle)->i) // add_ib
-    {
-        addr += nGameAddr;
-    }
-
-    int labelOffset = cleo->ReadParam(handle)->i;
-    int size = cleo->ReadParam(handle)->i;
-    uintptr_t hexAddr = GetLabelAddr(handle, labelOffset);
-
-    if(size > 0 && hexAddr)
-    {
-        aml->Unprot(addr);
-        aml->Read(addr, hexAddr, size);
-    }
-}
-CLEO_Fn(AML_SET_PRIVATE_VAR)
-{
-    cleo_ifs_t::data_t value = *(cleo->ReadParam(handle));
-    int idx = cleo->ReadParam(handle)->i;
-    SetPrivateVar(handle, idx, value);
-}
-CLEO_Fn(AML_GET_PRIVATE_VAR)
-{
-    int idx = cleo->ReadParam(handle)->i;
-    *(cleo->GetPointerToScriptVar(handle)) = GetPrivateVar(handle, idx);
-}
-CLEO_Fn(AML_GET_STACK_POINTER)
-{
-    cleo->GetPointerToScriptVar(handle)->i = (int)( GetAddonInfo(handle).GetVarStack() );
-}
-CLEO_Fn(AML_STACK_PUSH)
-{
-    GetAddonInfo(handle).PushVarToStack( cleo->ReadParam(handle)->i );
-}
-CLEO_Fn(AML_STACK_POP)
-{
-    GetAddonInfo(handle).PopVarFromStack( cleo->GetPointerToScriptVar(handle)->i );
-}
-CLEO_Fn(AML_STACK_ONLYPOP)
-{
-    GetAddonInfo(handle).PopStack();
-}
-CLEO_Fn(AML_STACK_ALLOC)
-{
-    int bytes = cleo->ReadParam(handle)->i;
-    cleo->GetPointerToScriptVar(handle)->i = (int)( GetAddonInfo(handle).AllocateFromStack(bytes) );
-}
-CLEO_Fn(AML_STACK_DEALLOC)
-{
-    int bytes = cleo->ReadParam(handle)->i;
-    GetAddonInfo(handle).DeallocateFromStack(bytes);
-}
-CLEO_Fn(AML_GET_ALIGNED_VALUE)
-{
-    int value = cleo->ReadParam(handle)->i;
-    if(value & 3) value -= (value & 3 - 4);
-    cleo->GetPointerToScriptVar(handle)->i = value;
-}
-
-void Init201Opcodes();
-void Init4Opcodes();
-void Init5Opcodes();
-void InitMathOpcodes();
-__attribute__((__aligned__(4))) char g_ScriptStore[256 * 0x100]; // 0x100 is the size of script in GTA:SA
-                                 // (VC has smaller size=0x88 so it's fine to use BIGGER static value)
-__attribute__((__aligned__(4))) char g_ScriptSpritesStore[4 * 1024] { 0 }; // 
-__attribute__((__aligned__(4))) char g_ScriptRectsStore[60 * 1024] { 0 }; // 
-ON_ALL_MODS_LOAD()
-{
-    if(!cleo) return;
-
-    nGameAddr = (uintptr_t)cleo->GetMainLibraryLoadAddress();
-    
-    CLEO_RegisterOpcode(0x3A00, AML_HAS_MOD_LOADED); // 3A00=2,%2d% = aml_has_mod_loaded %1s% // IF and SET
-    CLEO_RegisterOpcode(0x3A01, AML_HAS_MODVER_LOADED); // 3A01=3,%3d% = aml_has_mod_loaded %1s% version %2s% // IF and SET
-    CLEO_RegisterOpcode(0x3A02, AML_REDIRECT_CODE); // 3A02=4,aml_redirect_code %1d% add_ib %2d% to %3d% add_ib %4d%
-    CLEO_RegisterOpcode(0x3A03, AML_JUMP_CODE); // 3A03=4,aml_jump_code %1d% add_ib %2d% to %3d% add_ib %4d%
-    CLEO_RegisterOpcode(0x3A04, AML_GET_BRANCH_DEST); // 3A04=3,%3d% = aml_get_branch_dest %1d% add_ib %2d%
-    CLEO_RegisterOpcode(0x3A05, AML_MLS_SAVE); // 3A05=0,aml_mls_save
-    CLEO_RegisterOpcode(0x3A06, AML_MLS_HAS_VALUE); // 3A06=1,aml_mls_has_value %1s% // IF and SET
-    CLEO_RegisterOpcode(0x3A07, AML_MLS_DELETE_VALUE); // 3A07=1,aml_mls_delete_value %1s%
-    CLEO_RegisterOpcode(0x3A08, AML_MLS_SET_INT); // 3A08=2,aml_mls_set_int %1s% to %2d%
-    CLEO_RegisterOpcode(0x3A09, AML_MLS_SET_FLOAT); // 3A09=2,aml_mls_set_float %1s% to %2d%
-    CLEO_RegisterOpcode(0x3A0A, AML_MLS_SET_STRING); // 3A0A=2,aml_mls_set_string %1s% to %2s%
-    CLEO_RegisterOpcode(0x3A0B, AML_MLS_GET_INT); // 3A0B=3,%3d% = aml_mls_get_int %1s% default %2d%
-    CLEO_RegisterOpcode(0x3A0C, AML_MLS_GET_FLOAT); // 3A0C=3,%3d% = aml_mls_get_float %1s% default %2d%
-    CLEO_RegisterOpcode(0x3A0D, AML_MLS_GET_STRING); // 3A0D=3,%3s% = aml_mls_get_string %1s% default %2s%
-    CLEO_RegisterOpcode(0x3A0E, AML_DO_OPCODE_EXIST); // 3A0E=1,do_opcode_exist %1d% // IF and SET
-    CLEO_RegisterOpcode(0x3A0F, AML_PUSH_STRING_TO_VAR); // 3A0F=2,push_string %1d% to_var %2d%
-    CLEO_RegisterOpcode(0x3A10, AML_WRITE_FLOAT); // 3A10=3,write_float %1d% to %2d% add_ib %3d%
-    CLEO_RegisterOpcode(0x3A11, AML_VIBRATE); // 3A11=1,aml_vibrate %1d% ms
-    CLEO_RegisterOpcode(0x3A12, AML_VIBRATE_STOP); // 3A12=0,aml_stop_vibro
-    CLEO_RegisterOpcode(0x3A13, AML_SHOW_TOAST); // 3A13=2,aml_show_toast %2s% longer %1d%
-    CLEO_RegisterOpcode(0x3A14, AML_BATTERY_LEVEL); // 3A14=1,%1d% = aml_get_battery_percentage // float
-    CLEO_RegisterOpcode(0x3A15, AML_ANDROID_SDK_INT); // 3A15=1,%1d% = aml_get_android_ver
-    CLEO_RegisterOpcode(0x3A16, AML_WRITE_HEX); // 3A16=4,aml_write_hex_at %1d% add_ib %2d% from_label %3d% size %4d%
-    CLEO_RegisterOpcode(0x3A17, AML_READ_HEX); // 3A17=4,aml_read_hex_at %1d% add_ib %2d% to_label %3d% size %4d%
-    CLEO_RegisterOpcode(0x3A18, AML_SET_PRIVATE_VAR); // 3A18=2,aml_set_private_var %2d% = %1d%
-    CLEO_RegisterOpcode(0x3A19, AML_GET_PRIVATE_VAR); // 3A19=2,%2d% = aml_get_private_var %1d%
-    CLEO_RegisterOpcode(0x3A1A, AML_GET_STACK_POINTER); // 3A1A=1,%1d% = aml_get_stack_ptr
-    CLEO_RegisterOpcode(0x3A1B, AML_STACK_PUSH); // 3A1B=1,aml_push_stack %1d%
-    CLEO_RegisterOpcode(0x3A1C, AML_STACK_POP); // 3A1C=1,%1d% = aml_pop_stack
-    CLEO_RegisterOpcode(0x3A1D, AML_STACK_ONLYPOP); // 3A1D=0,aml_only_pop_stack
-    CLEO_RegisterOpcode(0x3A1E, AML_STACK_ALLOC); // 3A1E=2,%2d% = aml_alloc_stack_bytes %1d%
-    CLEO_RegisterOpcode(0x3A1F, AML_STACK_DEALLOC); // 3A1F=1,aml_dealloc_stack_bytes %1d%
-    CLEO_RegisterOpcode(0x3A20, AML_GET_ALIGNED_VALUE); // 3A20=2,%2d% = aml_get_aligned_value %1d%
-
-    // Fix Alexander Blade's ass code (returns NULL!!! BRUH)
-    cleo->GetCleoStorageDir = GetCLEODir;
-    cleo->GetCleoPluginLoadDir = GetCLEODir;
-
-    // CLEO Scripts limit
-    if(*nGameIdent == GTASA)
-    {
-        // 96 to 256
-        g_nMaxScriptsCount = 96;
-        if(cfg->GetBool("BumpScriptsLimit", true) &&
-           *(uintptr_t*)(nGameAddr + 0x679658) == (nGameAddr + 0x7B778C))
-        {
-            aml->WriteAddr(nGameAddr + 0x679658, &g_ScriptStore[0]);
-            aml->Write32(nGameAddr + 0x329F88, 0x3F80F5B5);
-            g_nMaxScriptsCount = 256;
-        }
-
-        // We're gonna force that patch. More textures, more possibilities (before we get stuff per script)
-        /*if(cfg->GetBool("BumpScriptTexturesLimit", true) &&
-           *(uintptr_t*)(nGameAddr + 0x678EAC) == (nGameAddr + 0x8194DC))*/
-        {
-            aml->WriteAddr(nGameAddr + 0x678EAC, &g_ScriptSpritesStore[0]);
-            aml->WriteAddr(nGameAddr + 0x67915C, &g_ScriptRectsStore[0]);
-            aml->Write32(nGameAddr + 0x327E6E, 0x5F80F5B6); // CMissionCleanup::Process
-            aml->Write32(nGameAddr + 0x328298, 0x5F80F5B4); // CTheScripts::RemoveScriptTextureDictionary
-            aml->Write32(nGameAddr + 0x32A638, 0x5F80F5B4); // CTheScripts::Init
-            aml->Write32(nGameAddr + 0x1A3736, 0x74FCF640); // sub_1A3730
-            aml->Write32(nGameAddr + 0x1A37F4, 0x5F80F5B5); // sub_1A3750
-            aml->Write32(nGameAddr + 0x329E6C, 0x4F70F5B8); // CTheScripts::DrawScriptSpritesAndRectangles
-            aml->Write32(nGameAddr + 0x32A5FC, 0x4F70F5B6); // CTheScripts::Init
-            aml->Write32(nGameAddr + 0x32B040, 0x4F70F5B2); // CTheScripts::Process
-        }
-    }
-    else if(*nGameIdent == GTAVC)
-    {
-        // 128 to 256
-        g_nMaxScriptsCount = 128;
-        if(cfg->GetBool("BumpScriptsLimit", true) &&
-           *(uintptr_t*)(nGameAddr + 0x395C48) == (nGameAddr + 0x58F018))
-        {
-            aml->WriteAddr(nGameAddr + 0x395C48, &g_ScriptStore[0]);
-            aml->Write32(nGameAddr + 0x10B658, 0x4708F504);
-            g_nMaxScriptsCount = 256;
-        }
-    }
-
-    // CLEO Scripts binary storage limit
-    // from 2 megabytes to 16
-    aml->WriteAddr(nCLEOAddr + 0x193AC, (uintptr_t)&g_ScriptBytesBuffer[0]);
-    aml->Write32(nCLEOAddr + 0x6422, 0x9118F8D3);
-
-    // CLEO4+5 Opcodes
-    sprintf(g_szSavesPath, "%s/sav", cleo->GetCleoStorageDir());
-    Init201Opcodes();
-    Init4Opcodes();
-    Init5Opcodes();
-
-    HOOK(ProcessOneCommand, cleo->GetMainLibrarySymbol("_ZN14CRunningScript17ProcessOneCommandEv"));
-    HOOKPLT(CLEO_StartSingleCustomScript, nCLEOAddr + 0x1933C);
-
-    SET_TO(RemoveScriptFromList, cleo->GetMainLibrarySymbol("_ZN14CRunningScript20RemoveScriptFromListEPPS_"));
-    SET_TO(AddScriptToList, cleo->GetMainLibrarySymbol("_ZN14CRunningScript15AddScriptToListEPPS_"));
-    SET_TO(ShutdownThisScript, cleo->GetMainLibrarySymbol("_ZN14CRunningScript18ShutdownThisScriptEv"));
-    SET_TO(SetSprite2dTexture, cleo->GetMainLibrarySymbol("_ZN9CSprite2d10SetTextureEPc"));
-    SET_TO(DrawSprite2d, cleo->GetMainLibrarySymbol("_ZN9CSprite2d4DrawERK5CRectRK5CRGBA"));
-    SET_TO(DrawRectSprite2d, cleo->GetMainLibrarySymbol("_ZN9CSprite2d8DrawRectERK5CRectRK5CRGBA"));
-    SET_TO(DrawRotatedSprite2d, cleo->GetMainLibrarySymbol("_ZN9CSprite2d4DrawEffffffffRK5CRGBA"));
-    SET_TO(FindTxdSlot, cleo->GetMainLibrarySymbol("_ZN9CTxdStore11FindTxdSlotEPKc"));
-    SET_TO(PushCurrentTxd, cleo->GetMainLibrarySymbol("_ZN9CTxdStore14PushCurrentTxdEv"));
-    SET_TO(SetCurrentTxd, cleo->GetMainLibrarySymbol("_ZN9CTxdStore13SetCurrentTxdEiPKc"));
-    if(!SetCurrentTxd) SET_TO(SetCurrentTxd, cleo->GetMainLibrarySymbol("_ZN9CTxdStore13SetCurrentTxdEi"));
-    SET_TO(PopCurrentTxd, cleo->GetMainLibrarySymbol("_ZN9CTxdStore13PopCurrentTxdEv"));
-
-    SET_TO(ppActiveScripts, cleo->GetMainLibrarySymbol("_ZN11CTheScripts14pActiveScriptsE"));
-    SET_TO(ppIdleScripts, cleo->GetMainLibrarySymbol("_ZN11CTheScripts12pIdleScriptsE"));
-    SET_TO(ScriptSprites, *(void**)(nGameAddr + (*nGameIdent == GTASA ? 0x678EAC : 0x3945A4)));
-    ScriptSpritesOrg = ScriptSprites;
-    if(*nGameIdent == GTASA)
-    {
-        HOOK(DrawScriptStuff, cleo->GetMainLibrarySymbol("_ZN4CHud14DrawScriptTextEh"));
-        SET_TO(m_aDefaultOpcodeFuncs, nGameAddr + 0x665594);
-        HOOKPLT(ProcessScript, nGameAddr + 0x670A9C);
-    }
-    else if(*nGameIdent == GTAVC)
-    {
-        static GTAScriptHandler customHandler[15];
-        m_aDefaultOpcodeFuncs = &customHandler[0];
-
-        SET_TO(customHandler[0], cleo->GetMainLibrarySymbol("_ZN14CRunningScript20ProcessCommands0To99Ei"));
-        SET_TO(customHandler[1], cleo->GetMainLibrarySymbol("_ZN14CRunningScript23ProcessCommands100To199Ei"));
-        SET_TO(customHandler[2], cleo->GetMainLibrarySymbol("_ZN14CRunningScript23ProcessCommands200To299Ei"));
-        SET_TO(customHandler[3], cleo->GetMainLibrarySymbol("_ZN14CRunningScript23ProcessCommands300To399Ei"));
-        SET_TO(customHandler[4], cleo->GetMainLibrarySymbol("_ZN14CRunningScript23ProcessCommands400To499Ei"));
-        SET_TO(customHandler[5], cleo->GetMainLibrarySymbol("_ZN14CRunningScript23ProcessCommands500To599Ei"));
-        SET_TO(customHandler[6], cleo->GetMainLibrarySymbol("_ZN14CRunningScript23ProcessCommands600To699Ei"));
-        SET_TO(customHandler[7], cleo->GetMainLibrarySymbol("_ZN14CRunningScript23ProcessCommands700To799Ei"));
-        SET_TO(customHandler[8], cleo->GetMainLibrarySymbol("_ZN14CRunningScript23ProcessCommands800To899Ei"));
-        SET_TO(customHandler[9], cleo->GetMainLibrarySymbol("_ZN14CRunningScript23ProcessCommands900To999Ei"));
-        SET_TO(customHandler[10], cleo->GetMainLibrarySymbol("_ZN14CRunningScript25ProcessCommands1000To1099Ei"));
-        SET_TO(customHandler[11], cleo->GetMainLibrarySymbol("_ZN14CRunningScript25ProcessCommands1100To1199Ei"));
-        SET_TO(customHandler[12], cleo->GetMainLibrarySymbol("_ZN14CRunningScript25ProcessCommands1200To1299Ei"));
-        SET_TO(customHandler[13], cleo->GetMainLibrarySymbol("_ZN14CRunningScript25ProcessCommands1300To1399Ei"));
-        SET_TO(customHandler[14], cleo->GetMainLibrarySymbol("_ZN14CRunningScript25ProcessCommands1400To1499Ei"));
-
-        HOOKBL(GTAVC_DrawBeforeFade, nGameAddr + 0x1E9112);
-        HOOKBL(GTAVC_DrawAfterFade, nGameAddr + 0x1ECA46);
-        HOOK(ProcessScript, cleo->GetMainLibrarySymbol("_ZN14CRunningScript7ProcessEv"));
-    }
-
-    // MathOperations Opcodes
-    InitMathOpcodes();
-
-    // DMA Fix (only in GTA:SA!)
-    if(*nGameIdent == GTASA)
-    {
-        aml->Write8(nGameAddr + 0x32950A + 0x1, 0x68);
-    }
-
-    // CLEO 2.0.1: Fixed 8byte string reading (fixes opcode 0DDE)
-    aml->Write16(nCLEOAddr + 0x689A, 0x1C79);
-    aml->Write16(nCLEOAddr + 0x68A6, 0x3309);
-}
-
-ON_MOD_UNLOAD()
-{
-    delete pCfgCLEOLocation;
-    delete pCfgCLEORedArrow;
-    delete pCfgCLEOMenuColor;
-    delete pCfgCLEOMenuArrowColor;
-    delete pCfgCLEOMenuArrowPressedAlpha;
-}
-
-ON_GAME_CRASH()
-{
-    // Print lastScript* data to the cleo logging!
-    if(!cleo) return;
-    cleo->PrintToCleoLog("[ The game crashed ]");
-
-    if(scriptDebugger)
-    {
-        char buf[512], defName[8], custName[128];
-        int callNum = 0;
-
-        cleo->PrintToCleoLog("The data below is not guaranteed to be correct!");
-        cleo->PrintToCleoLog("CLEO callstack list:");
-        for(int i = SCRIPTS_LOG_COUNT-1; i >= 0; --i)
-        {
-            if(!lastScriptHandle[i] || !lastScriptPC[i]) continue;
-        
-            // Check if this script handle is still correct
-            // If it is, we have a name, filename, a complete script code and more!
-            if(!IsValidScriptHandle(lastScriptHandle[i]))
-            {
-                // It does not contain a valid data anymore: was deleted or something like that.
-                snprintf(buf, sizeof(buf), "CALL #%d, Unknown Script 0x%08X, OpCode %04X", ++callNum, (uintptr_t)lastScriptHandle[i], lastScriptOp[i]);
-                cleo->PrintToCleoLog(buf);
-                continue;
-            }
-
-            uint8_t *backupPC = GetPC(lastScriptHandle[i]);
-            GetPC(lastScriptHandle[i]) = lastScriptPC[i];
-
-            bool isCustom = GetAddonInfo(lastScriptHandle[i]).isCustom;
-            uint16_t lastScriptOpcode = Read2Bytes(lastScriptHandle[i]);
-            strncpy(defName, ((GTAScript*)lastScriptHandle[i])->name, sizeof(defName)); defName[sizeof(defName)-1] = 0;
-            custName[0] = 0;
-            if(isCustom)
-            {
-                void* parentThread = GetAddonInfo(lastScriptHandle[i]).parentThread;
-                if(parentThread)
-                {
-                    const char* filename = CLEO_GetScriptFilename(parentThread);
-                    if(filename)
-                    {
-                        snprintf(custName, sizeof(custName), "thread of \"%s\"", filename);
-                    }
-                    else
-                    {
-                        strncpy(custName, "thread of \"unknown script\"", sizeof(custName));
-                    }
-                    custName[sizeof(custName)-1] = 0;
-                }
-                else
-                {
-                    const char* filename = CLEO_GetScriptFilename(lastScriptHandle[i]);
-                    if(filename) strncpy(custName, filename, sizeof(custName)); custName[sizeof(custName)-1] = 0;
-                }
-            }
-            
-            snprintf(buf, sizeof(buf), "CALL #%d, %s Script '%s', OpCode %04X", ++callNum, isCustom ? "CLEO" : "Game", custName[0] != 0 ? custName : defName, lastScriptOpcode);
-            cleo->PrintToCleoLog(buf);
-
-            GetPC(lastScriptHandle[i]) = backupPC;
-        }
-        cleo->PrintToCleoLog("[ Crashlog Ending ]");
-    }
-    else
-    {
-        cleo->PrintToCleoLog("[ Script debugging was not enabled ]");
-    }
-}
-
-//ON_NEW_INTERFACE()
-//{
-//    if(!strcmp(name, "SAUtils"))
-//    {
-//        sautils = (ISAUtils*)ptr;
-//        SAUtilsStarted();
-//    }
-//}

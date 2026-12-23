@@ -1,47 +1,54 @@
-name: AML Mod Compiler
+name: CLEO 64-bit AML Mod
 
 on:
   push:
-    branches: [ "RUSJJ_CLEO_MOD" ]
+    branches: [ "feature/arm64-gta-sa-classic-menu" ]
   pull_request:
-    branches: [ "RUSJJ_CLEO_MOD" ]
+    branches: [ "feature/arm64-gta-sa-classic-menu" ]
+  workflow_dispatch:
 
 jobs:
-  build:
+  build-arm64:
+    name: Build arm64-v8a for GTA SA 2.11.311
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository and submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
-    - name: Checkout repository...
-      uses: actions/checkout@v4
-      with:
-        submodules: recursive
+      - name: Download AML mod headers and support sources
+        uses: wei/wget@v1
+        with:
+          args: -O ./AML_src.zip https://github.com/RusJJ/AndroidModLoader/archive/refs/heads/main.zip
 
-    - name: Download AndroidModLoader`s mod template...
-      uses: wei/wget@v1
-      with:
-        args: -O ./AML_src.zip https://github.com/RusJJ/AndroidModLoader/archive/refs/heads/main.zip
+      - name: Install AML mod support
+        run: |
+          unzip -q ./AML_src.zip
+          rm -rf ./mod
+          mv ./AndroidModLoader-main/mod ./mod
 
-    - name: Install AndroidModLoader`s mod template...
-      run: |
-        unzip ./AML_src.zip
-        mv ./AndroidModLoader-main/mod ./mod
+      - name: Install Android NDK r24
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r24
+          local-cache: true
 
-    - name: Get SAUtils...
-      uses: wei/wget@v1
-      with:
-        args: -O ./isautils.h https://github.com/AndroidModLoader/SAUtils/raw/main/isautils.h
+      - name: Build 64-bit module
+        run: ndk-build NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=./Android.mk NDK_APPLICATION_MK=./Application.mk NDK_DEBUG=0 -j2
 
-    - name: Install Android NDK (r24)...
-      uses: nttld/setup-ndk@v1
-      with:
-        ndk-version: r24
-        local-cache: true
+      - name: Verify ELF architecture and exports
+        run: |
+          test -s libs/arm64-v8a/libCLEOMod.so
+          file libs/arm64-v8a/libCLEOMod.so
+          READ_ELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          "$READ_ELF" -h libs/arm64-v8a/libCLEOMod.so | grep -E 'Class:.*ELF64|Machine:.*AArch64'
+          "$READ_ELF" -Ws libs/arm64-v8a/libCLEOMod.so | grep -E '__GetModInfo|OnModLoad'
 
-    - name: Build the code...
-      run: ndk-build NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=./Android.mk NDK_APPLICATION_MK=./Application.mk NDK_DEBUG=0 -j4
-
-    - name: Upload the mod!
-      uses: actions/upload-artifact@v4
-      with:
-        name: compiled-mod.zip
-        path: ./libs
+      - name: Upload installable AML library
+        uses: actions/upload-artifact@v4
+        with:
+          name: CLEOMod-arm64-v8a
+          path: libs/arm64-v8a/libCLEOMod.so
+          if-no-files-found: error
+          retention-days: 30
