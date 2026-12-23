@@ -58,6 +58,8 @@ bool g_arrowEnabled = true;
 bool g_arrowOneShotConsumed = false;
 uint64_t g_arrowUntil = 0;
 uint32_t g_arrowFrame = 0;
+bool g_menuButtonDown = false;
+uint64_t g_menuButtonEventAt = 0;
 
 int PageCount() {
     const int count = static_cast<int>(g_menuItems.size());
@@ -349,6 +351,17 @@ bool PointSlideDone(uint32_t from, uint32_t to, uint32_t minTimeMs, uint32_t max
             finger.upAt - finger.downAt <= maxTimeMs && now <= finger.upAt + kTouchLifetimeMs) return true;
     }
     return false;
+}
+
+void MenuButtonEvent(bool pressed) {
+    g_menuButtonDown = pressed;
+    g_menuButtonEventAt = NowMs();
+}
+
+bool MenuButtonState() { return g_menuButtonDown; }
+
+bool MenuButtonPressedTimed(uint32_t minTimeMs) {
+    return g_menuButtonDown && g_menuButtonEventAt != 0 && g_menuButtonEventAt + minTimeMs <= NowMs();
 }
 
 } // namespace cleomenu
