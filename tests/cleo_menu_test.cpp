@@ -2,57 +2,54 @@
 
 #include <cassert>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 using namespace cleomenu;
 
-static int g_rectCalls = 0;
+static int g_polyCalls = 0;
 static int g_textCalls = 0;
 
-static void DrawRectStub(float, float, float, float, const Colour&) { ++g_rectCalls; }
-static void DrawTextStub(float, float, const char*, float, const Colour&) { ++g_textCalls; }
+static void DrawPolyStub(float, float, float, float, float, float, float, float, const Colour&) {
+    ++g_polyCalls;
+}
+static void DrawTextStub(const char*, float, float, Align, float, float, const Colour&, Style) {
+    ++g_textCalls;
+}
 
 int main() {
-    std::vector<Item> builtin{
-        {"first", 17}, {"second", 18}, {"third", 19}, {"fourth", 20},
-        {"fifth", 21}, {"sixth", 22}, {"seventh", 23}, {"eighth", 24},
-        {"ninth", 25}, {"tenth", 26}
-    };
-    SetBuiltinItems(builtin);
+    // The original CLEO Android menu opens on the center-top -> center-bottom
+    // 3x3 touch-grid slide used by its embedded sa_menu_script.
+    Touch(2, 0, 500, 100, 1000.0f, 1000.0f); // point 4
+    Touch(1, 0, 500, 800, 1000.0f, 1000.0f); // point 6
+    assert(TakeOpenRequest());
+    assert(!TakeOpenRequest());
 
-    // Standard CLEO gesture: start around top-center and swipe down through center.
-    Touch(2, 0, 500, 80, 1000.0f, 1000.0f);
-    Touch(1, 0, 500, 500, 1000.0f, 1000.0f);
-    assert(IsBuiltinOpen());
-    Draw(1000.0f, 1000.0f, DrawRectStub, DrawTextStub);
-    assert(g_rectCalls >= 2);
-    assert(g_textCalls >= 9);
+    // 0DF2 creates the script-driven menu; drawing preserves its original
+    // panel geometry, labels, close target and 8-row page layout.
+    CreateCustom("CLEO MENU", "CLOSE", {
+        "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"
+    });
+    Draw(DrawPolyStub, DrawTextStub);
+    assert(g_polyCalls >= 1);
+    assert(g_textCalls >= 11);
 
-    // A completed tap on a row returns the associated .csi file index.
-    Touch(2, 0, 500, 220, 1000.0f, 1000.0f);
-    Touch(1, 0, 500, 220, 1000.0f, 1000.0f);
-    assert(TakePendingBuiltinScript() == 17);
-    assert(!IsOpen());
-
-    // Script-created menus expose the standard touched-item / active-index contract.
-    CreateCustom("TEST MENU", "CLOSE", {"one", "two", "three", "four", "five", "six", "seven", "eight", "nine"});
-    Draw(1000.0f, 1000.0f, DrawRectStub, DrawTextStub);
-    Touch(2, 0, 500, 290, 1000.0f, 1000.0f);
-    Touch(1, 0, 500, 290, 1000.0f, 1000.0f);
+    // The original menu reports a touch on DOWN through 0DF4; it does not
+    // require a second synthetic tap event on UP.
+    Touch(2, 0, 500, 330, 1000.0f, 1000.0f); // second row
     assert(GetTouchedItemIndex(500) == 1);
     SetActiveItemIndex(8);
     assert(GetActiveItemIndex() == 8);
 
-    // Page arrows wrap through the same eight-entry pages as the Android CLEO menu.
+    // Original triangular page arrows wrap through eight-item pages.
     CreateCustom("PAGED", "CLOSE", {
         "0","1","2","3","4","5","6","7","8","9","10","11"
     });
-    Draw(1000.0f, 1000.0f, DrawRectStub, DrawTextStub);
-    Touch(2, 0, 710, 500, 1000.0f, 1000.0f);
-    Touch(1, 0, 710, 500, 1000.0f, 1000.0f);
+    Draw(DrawPolyStub, DrawTextStub);
+    Touch(2, 0, 705, 500, 1000.0f, 1000.0f);
     assert(GetActiveItemIndex() == 8);
 
-    // Touch-point and slide helpers power CLEO's 00E1/80E1 and 0DE0/0DE1 opcodes.
+    // Touch-point timing and slide helpers back 00E1/80E1 and 0DE0/0DE1.
     Close();
     Touch(2, 1, 500, 500, 1000.0f, 1000.0f); // point 5
     assert(PointTouched(5));
