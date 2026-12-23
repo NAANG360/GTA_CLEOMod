@@ -26,7 +26,6 @@ void Draw(DrawPoly drawPoly, DrawText drawText);
 
 // Android AND_TouchEvent values: NONE=0, UP=1, DOWN=2, HOLD=3.
 void Touch(int type, int fingerId, int x, int y, float screenWidth, float screenHeight);
-bool TakeOpenRequest();
 
 int GetTouchedItemIndex(uint32_t maxAgeMs);
 void SetActiveItemIndex(int index);
