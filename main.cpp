@@ -166,7 +166,6 @@ bool VerifyTargetBuild() {
 
 StartScriptFn g_startScript = nullptr;
 RunningScript** g_idleScriptsHead = nullptr;
-RunningScript** g_idleScriptsHead = nullptr;
 RunningScript** g_activeScriptsHead = nullptr;
 uint16_t* g_onAMissionFlag = nullptr;
 uint8_t* g_missionBlock = nullptr;
@@ -1112,6 +1111,8 @@ void ExecuteInstantMissionSkip() {
                  static_cast<unsigned>(oldSp), stack0Offset);
     cleomenu::ShowStatusMessage("SKIPPING MISSION...");
 }
+
+void RefreshScriptStates();
 
 void RunScriptVmTasks() {
     if (!g_runtimeReady.load()) return;
