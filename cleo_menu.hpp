@@ -22,6 +22,7 @@ void Close();
 bool IsOpen();
 void ShowOpenArrow();
 void HideOpenArrow();
+void ShowStatusMessage(const std::string& message, uint32_t durationMs = 2600);
 void Draw(DrawPoly drawPoly, DrawText drawText);
 
 // Android AND_TouchEvent values: NONE=0, UP=1, DOWN=2, HOLD=3.

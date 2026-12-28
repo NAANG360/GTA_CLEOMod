@@ -59,6 +59,8 @@ uint8_t g_menuSelectedItemFontColor[4] = {40, 235, 24, 255};
 uint64_t g_arrowDrawUntilTime = 0;
 uint32_t g_arrowFrames = 0;
 bool g_arrowShownOnce = false;
+std::string g_statusMessage;
+uint64_t g_statusDrawUntilTime = 0;
 
 bool InsideRect(float x, float y, float x1, float y1, float x2, float y2) {
     return x >= x1 && y >= y1 && x <= x2 && y <= y2;
@@ -296,6 +298,11 @@ void HideOpenArrow() {
     g_arrowFrames = 0;
 }
 
+void ShowStatusMessage(const std::string& message, uint32_t durationMs) {
+    g_statusMessage = message;
+    g_statusDrawUntilTime = message.empty() ? 0 : (NowMs() + durationMs);
+}
+
 void Draw(DrawPoly drawPoly, DrawText drawText) {
     if (!drawPoly || !drawText) return;
     const uint64_t now = NowMs();
@@ -307,7 +314,15 @@ void Draw(DrawPoly drawPoly, DrawText drawText) {
                   drawPoly, drawText);
         if (g_arrowFrames++ == maxFrames + freezeFrames) g_arrowFrames = 0;
     }
-    if (g_menuActivePage != -1) DrawMenu(drawPoly, drawText);
+    if (g_menuActivePage != -1) {
+        DrawMenu(drawPoly, drawText);
+    } else if (!g_statusMessage.empty() && now < g_statusDrawUntilTime) {
+        const Colour bg{20, 48, 72, 185};
+        const Colour fg{252, 250, 250, 255};
+        drawPoly(0.24f, 0.06f, 0.76f, 0.06f, 0.24f, 0.145f, 0.76f, 0.145f, bg);
+        drawText(g_statusMessage.c_str(), 0.5f, 0.082f, Align::Center,
+                 0.52f, 1.35f, fg, Style::Simple);
+    }
 }
 
 void Touch(int type, int fingerId, int x, int y, float screenWidth, float screenHeight) {

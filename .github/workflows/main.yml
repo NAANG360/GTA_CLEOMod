@@ -41,7 +41,7 @@ jobs:
 
       - name: Validate CLEO menu and touch state machine
         run: |
-          g++ -std=c++17 -Wall -Wextra -Werror -I. cleo_menu.cpp tests/cleo_menu_test.cpp -o /tmp/cleo-menu-test
+          g++ -std=c++17 -Wall -Wextra -Werror -I. cleo_menu.cpp mission_skip.cpp tests/cleo_menu_test.cpp -o /tmp/cleo-menu-test
           /tmp/cleo-menu-test
 
       - name: Build 64-bit module
@@ -60,6 +60,7 @@ jobs:
           mkdir -p dist
           cp libs/arm64-v8a/libCLEOMod.so dist/libCLEOMod.so
           cp third_party/CLEO-ANDROID-LICENSE dist/LICENSE-CLEO-ANDROID.txt
+          sha256sum dist/libCLEOMod.so | tee dist/SHA256SUMS.txt
 
       - name: Upload installable AML library
         uses: actions/upload-artifact@v4

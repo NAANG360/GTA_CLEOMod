@@ -2,6 +2,7 @@
 #include <mod/logger.h>
 #include "cleo_menu.hpp"
 #include "core_menu.h"
+#include "mission_skip.hpp"
 
 #include <algorithm>
 #include <array>
@@ -18,6 +19,7 @@
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <elf.h>
 #include <link.h>
 #include <fstream>
@@ -28,7 +30,7 @@
 #include <utility>
 #include <vector>
 
-MYMOD(net.naang360.cleomod, CLEO Mod for GTA SA 64-bit, 0.1.0, NAANG360)
+MYMOD(net.naang360.cleomod, CLEO Mod for GTA SA 64-bit, 0.2.0, NAANG360)
 NEEDGAME(com.rockstargames.gtasa)
 
 namespace {
@@ -78,6 +80,7 @@ struct ScriptFile {
     bool autoStart = false;
     bool invokable = false;
     bool everStarted = false;
+    bool builtInSkipMission = false;
     int invokableId = -1;
     std::string displayName;
     std::unique_ptr<uint8_t[]> code;
@@ -110,6 +113,7 @@ using ScreenFn = int (*)();
 using TouchFn = void (*)(int, int, int, int);
 using KeyboardFn = void (*)(bool, int32_t, int32_t, bool);
 using TickFn = void (*)(float);
+using ScriptsProcessFn = void (*)();
 
 void* g_gameHandle = nullptr;
 
@@ -162,6 +166,12 @@ bool VerifyTargetBuild() {
 
 StartScriptFn g_startScript = nullptr;
 RunningScript** g_idleScriptsHead = nullptr;
+RunningScript** g_idleScriptsHead = nullptr;
+RunningScript** g_activeScriptsHead = nullptr;
+uint16_t* g_onAMissionFlag = nullptr;
+uint8_t* g_missionBlock = nullptr;
+uint8_t* g_cutsceneRunning = nullptr;
+ScriptsProcessFn g_originalScriptsProcess = nullptr;
 ProcessFn g_originalProcess = nullptr;
 ProcessOneCommandFn g_originalProcessOneCommand = nullptr;
 ShutdownScriptFn g_shutdownScript = nullptr;
@@ -197,6 +207,8 @@ int g_menuScriptIndex = -1;
 std::unordered_map<uint32_t, uint32_t> g_mutexVars;
 std::atomic<bool> g_runtimeReady{false};
 std::atomic<bool> g_idleExhaustionLogged{false};
+std::atomic<bool> g_skipMissionRequested{false};
+std::atomic<bool> g_scriptsProcessHooked{false};
 uint64_t g_runtimeStartMs = 0;
 std::unordered_map<std::string, std::vector<uint16_t>> g_gxtEntries;
 using TextGetFn = uint16_t* (*)(void*, const char*);
@@ -430,10 +442,22 @@ void ScanScripts() {
     std::sort(g_scripts.begin(), g_scripts.end(), [](const ScriptFile& a, const ScriptFile& b) {
         return strcasecmp(a.name.c_str(), b.name.c_str()) < 0;
     });
+    // Built-in Instant Mission Skip menu action occupies CSI_0 (top of page 1)
+    // so it is always accessible without modifying the embedded menu script or swipe logic.
+    ScriptFile skipEntry;
+    skipEntry.name = "__builtin_skip_mission";
+    skipEntry.invokable = true;
+    skipEntry.builtInSkipMission = true;
+    skipEntry.invokableId = 0;
+    skipEntry.displayName = "SKIP MISSION";
+    g_scripts.insert(g_scripts.begin(), std::move(skipEntry));
+    g_gxtEntries["CSI_0"] = Utf8ToUtf16("SKIP MISSION");
+
     g_menuScriptIndex = -1;
-    int invokableId = 0;
+    int invokableId = 1;
     for (size_t i = 0; i < g_scripts.size(); ++i) {
         ScriptFile& script = g_scripts[i];
+        if (script.builtInSkipMission) continue;
         // Never put a script with a missing/empty bytecode buffer into either
         // the auto-start queue or the CSI list. StartNewScript dereferences its
         // first argument immediately on this game build.
@@ -454,18 +478,24 @@ void ScanScripts() {
         }
     }
     // Load user FXT files after generating default CSI_n entries so an explicit
-    // FXT definition can override the display label, as it does in CLEO Android.
+    // FXT definition can override user script labels, while preserving CSI_0.
     for (const std::string& path : g_fxtPaths) LoadFxtFile(path);
+    g_gxtEntries["CSI_0"] = Utf8ToUtf16("SKIP MISSION");
     logger->Info("CLEO: discovered %u scripts (%d invokable, %u auto-start); %u FXT files",
                  static_cast<unsigned>(g_scripts.size()), invokableId, static_cast<unsigned>(g_autostart.size()),
                  static_cast<unsigned>(g_fxtPaths.size()));
 }
 
+size_t ReadableBytes(const void* address, size_t wanted);
+
 size_t IdleScriptCount() {
-    if (!g_idleScriptsHead) return 0;
+    if (!g_idleScriptsHead || ReadableBytes(g_idleScriptsHead, sizeof(RunningScript*)) < sizeof(RunningScript*)) {
+        return 0;
+    }
     size_t count = 0;
     RunningScript* current = *g_idleScriptsHead;
     while (current && count < kMaxGameScriptThreads) {
+        if (ReadableBytes(current, sizeof(RunningScript)) < sizeof(RunningScript)) break;
         ++count;
         current = static_cast<RunningScript*>(current->next);
     }
@@ -473,12 +503,21 @@ size_t IdleScriptCount() {
 }
 
 bool HasIdleScriptSlot() {
-    return g_idleScriptsHead && *g_idleScriptsHead;
+    return IdleScriptCount() > 0;
+}
+
+bool HasActiveGameScripts() {
+    if (!g_activeScriptsHead || ReadableBytes(g_activeScriptsHead, sizeof(RunningScript*)) < sizeof(RunningScript*)) {
+        return false;
+    }
+    RunningScript* head = *g_activeScriptsHead;
+    return head && ReadableBytes(head, sizeof(RunningScript)) >= sizeof(RunningScript);
 }
 
 bool StartScript(size_t index) {
     if (index >= g_scripts.size() || !g_startScript || !g_idleScriptsHead) return false;
     ScriptFile& file = g_scripts[index];
+    if (file.builtInSkipMission) return false;
     // Defensive boundary: the supported game's StartNewScript crashes on a
     // null bytecode pointer instead of rejecting it. Keep this check here even
     // though ScanScripts filters invalid entries before scheduling them.
@@ -816,7 +855,11 @@ bool HandleCleoMenuOpcode(RunningScript* script, uint16_t opcode) {
                 }
             }
             if (!selected) *output = -1;
-            else {
+            else if (selected->builtInSkipMission) {
+                g_skipMissionRequested.store(true);
+                logger->Info("CLEO: SKIP MISSION selected from menu (id=%d)", second);
+                *output = 0;
+            } else {
                 bool running = false;
                 if (selected->thread) {
                     running = static_cast<RunningScript*>(selected->thread)->isActive != 0;
@@ -955,8 +998,173 @@ int8_t HookProcessOneCommand(RunningScript* script) {
     return g_originalProcessOneCommand ? g_originalProcessOneCommand(script) : 0;
 }
 
+void ExecuteInstantMissionSkip() {
+    if (!g_activeScriptsHead ||
+        ReadableBytes(g_activeScriptsHead, sizeof(RunningScript*)) < sizeof(RunningScript*)) {
+        logger->Print(LogP_Warn, "CLEO: SKIP MISSION unavailable (pActiveScripts unresolved)");
+        cleomenu::ShowStatusMessage("SKIP UNAVAILABLE");
+        return;
+    }
+
+    bool onMissionKnown = false;
+    int32_t onMissionVal = 0;
+    if (g_onAMissionFlag && g_scriptSpace &&
+        ReadableBytes(g_onAMissionFlag, sizeof(uint16_t)) >= sizeof(uint16_t)) {
+        const uint16_t flagOffset = *g_onAMissionFlag;
+        if (flagOffset + sizeof(int32_t) <= kScriptSpaceSize &&
+            ReadableBytes(g_scriptSpace + flagOffset, sizeof(int32_t)) >= sizeof(int32_t)) {
+            memcpy(&onMissionVal, g_scriptSpace + flagOffset, sizeof(onMissionVal));
+            onMissionKnown = true;
+        }
+    }
+
+    RunningScript* mission = nullptr;
+    RunningScript* cur = *g_activeScriptsHead;
+    size_t walked = 0;
+    while (cur && walked < kMaxGameScriptThreads) {
+        if (ReadableBytes(cur, sizeof(RunningScript)) < sizeof(RunningScript)) break;
+        if (cur->isActive != 0 && cur->isMission != 0 && !IsManagedScriptThread(cur)) {
+            mission = cur;
+            break;
+        }
+        cur = static_cast<RunningScript*>(cur->next);
+        ++walked;
+    }
+
+    if (!mission || (onMissionKnown && onMissionVal == 0)) {
+        logger->Info("CLEO: SKIP MISSION ignored: no active mission (thread=%p onMissionKnown=%d onMission=%d walked=%zu)",
+                     mission, onMissionKnown, onMissionVal, walked);
+        cleomenu::ShowStatusMessage("NO ACTIVE MISSION");
+        return;
+    }
+
+    if (g_cutsceneRunning && ReadableBytes(g_cutsceneRunning, 1) >= 1 && *g_cutsceneRunning != 0) {
+        logger->Info("CLEO: SKIP MISSION deferred/refused: cutscene active (mission=%.8s)", mission->name);
+        cleomenu::ShowStatusMessage("WAIT FOR CUTSCENE");
+        return;
+    }
+
+    if (mission->wastedOrBusted != 0) {
+        logger->Info("CLEO: SKIP MISSION refused: mission %.8s is already wasted/busted", mission->name);
+        cleomenu::ShowStatusMessage("MISSION FAILED - RETRY FIRST");
+        return;
+    }
+
+    if (mission->sp == 0 || mission->sp > 8) {
+        logger->Info("CLEO: SKIP MISSION refused: mission %.8s in transition/cleanup (sp=%u)",
+                     mission->name, static_cast<unsigned>(mission->sp));
+        cleomenu::ShowStatusMessage("WAIT FOR MISSION TRANSITION");
+        return;
+    }
+
+    if (!mission->baseIP || !mission->currentIP || !mission->stack[0]) {
+        logger->Print(LogP_Warn, "CLEO: SKIP MISSION refused: invalid pointers in %.8s (base=%p ip=%p stack0=%p)",
+                      mission->name, mission->baseIP, mission->currentIP, mission->stack[0]);
+        cleomenu::ShowStatusMessage("SKIP UNAVAILABLE");
+        return;
+    }
+
+    const size_t readableBlock = ReadableBytes(mission->baseIP, missionskip::kMissionBlockSize);
+    if (readableBlock < 32) {
+        logger->Print(LogP_Warn, "CLEO: SKIP MISSION refused: unreadable mission block %p (readable=%zu)",
+                      mission->baseIP, readableBlock);
+        cleomenu::ShowStatusMessage("SKIP UNAVAILABLE");
+        return;
+    }
+
+    if (mission->stack[0] < mission->baseIP ||
+        mission->stack[0] >= mission->baseIP + readableBlock) {
+        logger->Print(LogP_Warn, "CLEO: SKIP MISSION refused: stack[0] %p outside mission block [%p, +%zu)",
+                      mission->stack[0], mission->baseIP, readableBlock);
+        cleomenu::ShowStatusMessage("WAIT FOR MISSION TRANSITION");
+        return;
+    }
+
+    const missionskip::PassBlockMatch match =
+        missionskip::FindMissionPassedEntry(mission->baseIP, readableBlock);
+    if (!match.found || match.entryOffset + 2 > readableBlock) {
+        const ptrdiff_t curOff = mission->currentIP - mission->baseIP;
+        logger->Print(LogP_Warn,
+                      "CLEO: SKIP MISSION unavailable for %.8s (no verified pass block; ipOff=%td sp=%u blockSize=%zu)",
+                      mission->name, curOff, static_cast<unsigned>(mission->sp), readableBlock);
+        cleomenu::ShowStatusMessage("SKIP UNAVAILABLE FOR MISSION");
+        return;
+    }
+
+    const ptrdiff_t oldIpOffset = mission->currentIP - mission->baseIP;
+    const ptrdiff_t stack0Offset = mission->stack[0] - mission->baseIP;
+    const uint16_t oldSp = mission->sp;
+
+    mission->currentIP = mission->baseIP + match.entryOffset;
+    mission->sp = 1;
+    mission->wakeTime = 0;
+    mission->logicalOp = 0;
+    mission->notFlag = 0;
+    mission->wastedOrBusted = 0;
+    mission->condResult = 0;
+
+    logger->Info("CLEO: SKIP MISSION redirected %.8s (gxt=%s anchor=%u usedLabel=%d) ip %td -> %zu, sp %u -> 1, stack0=%td",
+                 mission->name,
+                 match.missionGxtKey.empty() ? "<none>" : match.missionGxtKey.c_str(),
+                 static_cast<unsigned>(match.anchorKind),
+                 match.usedLabelTarget ? 1 : 0,
+                 oldIpOffset, match.entryOffset,
+                 static_cast<unsigned>(oldSp), stack0Offset);
+    cleomenu::ShowStatusMessage("SKIPPING MISSION...");
+}
+
+void RunScriptVmTasks() {
+    if (!g_runtimeReady.load()) return;
+    static thread_local bool inVmTasks = false;
+    if (inVmTasks) return;
+    inVmTasks = true;
+
+    RefreshScriptStates();
+
+    if (g_skipMissionRequested.exchange(false)) {
+        ExecuteInstantMissionSkip();
+    }
+
+    if (g_nextAutoStart < g_autostart.size() &&
+        NowMs() >= g_runtimeStartMs + 3000 &&
+        HasActiveGameScripts()) {
+        while (g_nextAutoStart < g_autostart.size()) {
+            if (!HasIdleScriptSlot()) {
+                if (!g_idleExhaustionLogged.exchange(true)) {
+                    logger->Print(LogP_Warn,
+                                  "CLEO: autostart paused: no idle GTA script threads (%zu scripts remain)",
+                                  g_autostart.size() - g_nextAutoStart);
+                }
+                break;
+            }
+            g_idleExhaustionLogged.store(false);
+            StartScript(g_autostart[g_nextAutoStart++]);
+        }
+    }
+
+    int pending = g_pendingStart.exchange(-1);
+    if (pending >= 0) {
+        if (HasActiveGameScripts() && HasIdleScriptSlot()) {
+            g_idleExhaustionLogged.store(false);
+            StartScript(static_cast<size_t>(pending));
+        } else {
+            g_pendingStart.store(pending);
+        }
+    }
+
+    inVmTasks = false;
+}
+
+void HookScriptsProcess() {
+    if (g_originalScriptsProcess) g_originalScriptsProcess();
+    RunScriptVmTasks();
+}
+
 void HookProcess(RunningScript* script) {
     if (g_originalProcess) g_originalProcess(script);
+    if (!g_scriptsProcessHooked.load()) {
+        RunScriptVmTasks();
+    }
 }
 
 float Width() {
@@ -1064,31 +1272,9 @@ void HookAfterFadeImpl() {
 
 void HookTick(float dt) {
     if (g_originalTick) g_originalTick(dt);
-    if (!g_runtimeReady.load()) return;
-    RefreshScriptStates();
-    if (g_nextAutoStart < g_autostart.size() && NowMs() >= g_runtimeStartMs + 3000) {
-        while (g_nextAutoStart < g_autostart.size()) {
-            if (!HasIdleScriptSlot()) {
-                if (!g_idleExhaustionLogged.exchange(true)) {
-                    logger->Print(LogP_Warn,
-                                  "CLEO: autostart paused: no idle GTA script threads (%zu scripts remain)",
-                                  g_autostart.size() - g_nextAutoStart);
-                }
-                break;
-            }
-            g_idleExhaustionLogged.store(false);
-            StartScript(g_autostart[g_nextAutoStart++]);
-        }
-    }
-    int pending = g_pendingStart.exchange(-1);
-    if (pending >= 0) {
-        if (HasIdleScriptSlot()) {
-            g_idleExhaustionLogged.store(false);
-            StartScript(static_cast<size_t>(pending));
-        } else {
-            g_pendingStart.store(pending);
-        }
-    }
+    // Script startup and mission-skip transitions execute on the script VM tick
+    // (CTheScripts::Process / CRunningScript::Process), never from OS_ApplicationTick,
+    // to avoid racing CTheScripts initialization or touching pIdleScripts mid-load.
 }
 
 void HookTouch(int type, int id, int x, int y) {
@@ -1105,6 +1291,14 @@ bool ResolveRuntime() {
     g_startScript = Resolve<StartScriptFn>("_ZN11CTheScripts14StartNewScriptEPh");
     g_idleScriptsHead = reinterpret_cast<RunningScript**>(
         GameSymbol("_ZN11CTheScripts12pIdleScriptsE"));
+    g_activeScriptsHead = reinterpret_cast<RunningScript**>(
+        GameSymbol("_ZN11CTheScripts14pActiveScriptsE"));
+    g_onAMissionFlag = reinterpret_cast<uint16_t*>(
+        GameSymbol("_ZN11CTheScripts13OnAMissionFlagE"));
+    g_missionBlock = reinterpret_cast<uint8_t*>(
+        GameSymbol("_ZN11CTheScripts12MissionBlockE"));
+    g_cutsceneRunning = reinterpret_cast<uint8_t*>(
+        GameSymbol("_ZN12CCutsceneMgr10ms_runningE"));
     g_localVariable = Resolve<LocalVariableFn>("_ZN14CRunningScript25GetPointerToLocalVariableEj");
     g_shutdownScript = Resolve<ShutdownScriptFn>("_ZN14CRunningScript18ShutdownThisScriptEv");
     g_updateCompareFlag = Resolve<UpdateCompareFlagFn>("_ZN14CRunningScript17UpdateCompareFlagEh");
@@ -1121,9 +1315,17 @@ bool ResolveRuntime() {
     const bool vmOk = g_startScript && g_localVariable && g_scriptSpace && idleListOk;
     const bool dimensionsOk = g_rsGlobal || (g_screenWidth && g_screenHeight);
     const bool drawOk = g_drawPolygon && g_fontDetails && g_printString && g_setFontStyle && dimensionsOk;
-    logger->Info("CLEO: original menu renderer vm=%d idleList=%d draw=%d polygon=%d fontDetails=%d print=%d style=%d RsGlobal=%d windowSize=%d screen=%d/%d",
-                 vmOk, idleListOk, drawOk, !!g_drawPolygon, !!g_fontDetails, !!g_printString,
+    logger->Info("CLEO: original menu renderer vm=%d idleList=%d activeList=%d onMission=%d missionBlock=%d cutscene=%d draw=%d polygon=%d fontDetails=%d print=%d style=%d RsGlobal=%d windowSize=%d screen=%d/%d",
+                 vmOk, idleListOk, !!g_activeScriptsHead, !!g_onAMissionFlag, !!g_missionBlock,
+                 !!g_cutsceneRunning, drawOk, !!g_drawPolygon, !!g_fontDetails, !!g_printString,
                  !!g_setFontStyle, !!g_rsGlobal, !!g_windowSize, !!g_screenWidth, !!g_screenHeight);
+    logger->Info("CLEO: vm symbols StartNewScript=%p pIdleScripts=%p pActiveScripts=%p ScriptSpace=%p OnAMissionFlag=%p MissionBlock=%p",
+                 reinterpret_cast<void*>(g_startScript),
+                 reinterpret_cast<void*>(g_idleScriptsHead),
+                 reinterpret_cast<void*>(g_activeScriptsHead),
+                 reinterpret_cast<void*>(g_scriptSpace),
+                 reinterpret_cast<void*>(g_onAMissionFlag),
+                 reinterpret_cast<void*>(g_missionBlock));
     if (!idleListOk) logger->Error("CLEO: pIdleScripts symbol is missing; refusing unsafe script startup");
     if (!vmOk) logger->Error("CLEO: script VM symbol set is incomplete");
     if (!drawOk) logger->Error("CLEO: original CLEO menu drawing symbols are incomplete");
@@ -1135,7 +1337,16 @@ bool ResolveRuntime() {
 ON_MOD_LOAD() {
     logger->SetTag("CLEO64");
     const char* package = aml->GetCurrentGame();
-    logger->Info("CLEO 64-bit runtime loading for %s", package ? package : "unknown game");
+    Dl_info selfInfo{};
+    if (dladdr(reinterpret_cast<void*>(&VerifyTargetBuild), &selfInfo)) {
+        logger->Info("CLEO 64-bit runtime (v0.2.0-ims) loading for %s from %s (base=%p)",
+                     package ? package : "unknown game",
+                     selfInfo.dli_fname ? selfInfo.dli_fname : "<unknown>",
+                     selfInfo.dli_fbase);
+    } else {
+        logger->Info("CLEO 64-bit runtime (v0.2.0-ims) loading for %s",
+                     package ? package : "unknown game");
+    }
 
     g_gameHandle = aml->GetLibHandle("libGame.so");
     if (!g_gameHandle) g_gameHandle = aml->GetLibHandle("libGTASA.so");
@@ -1176,17 +1387,22 @@ ON_MOD_LOAD() {
         return;
     }
 
-    // These improve script scheduling/input but are not needed to display the menu.
+    // Hook CTheScripts::Process (preferred) and CRunningScript::Process (fallback)
+    // so CLEO script startup and Instant Mission Skip execute synchronously on the
+    // game's script VM thread when active scripts are live.
+    const bool scriptsProcessHooked = HookSymbol("_ZN11CTheScripts7ProcessEv", (void*)HookScriptsProcess,
+                                                 (void**)&g_originalScriptsProcess);
+    g_scriptsProcessHooked.store(scriptsProcessHooked && g_originalScriptsProcess != nullptr);
     const bool processHooked = HookSymbol("_ZN14CRunningScript7ProcessEv", (void*)HookProcess,
                                           (void**)&g_originalProcess);
     const bool tickHooked = HookSymbol("_Z18OS_ApplicationTickf", (void*)HookTick,
                                        (void**)&g_originalTick);
     const bool keyboardHooked = HookSymbol("_Z17AND_KeyboardEventbiib", (void*)HookKeyboard,
                                            (void**)&g_originalKeyboard);
-    logger->Info("CLEO: optional hooks process=%d keyboard=%d; required script tick=%d",
-                 processHooked, keyboardHooked, tickHooked);
-    if (!tickHooked || !g_originalTick) {
-        logger->Error("CLEO: cannot start the embedded CLEO menu script; application tick hook unavailable");
+    logger->Info("CLEO: hooks scriptsProcess=%d scriptProcess=%d tick=%d keyboard=%d",
+                 g_scriptsProcessHooked.load(), processHooked, tickHooked, keyboardHooked);
+    if (!g_scriptsProcessHooked.load() && (!processHooked || !g_originalProcess)) {
+        logger->Error("CLEO: cannot schedule CLEO scripts safely; neither CTheScripts::Process nor CRunningScript::Process is hooked");
         return;
     }
 
